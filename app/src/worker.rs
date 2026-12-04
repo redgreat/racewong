@@ -1242,9 +1242,9 @@ async fn import_inner(
     if paths.is_empty() {
         return Err(t!("还没有勾选任何文件", "no file selected").to_string());
     }
-    // 先做通道自检，再逐个“解析 -> 上传 -> 释放”。旧实现会把所有文件的
-    // Vec<Record> 一次性留在内存里，大批量导入时峰值等于全部轨迹之和。
+    // 与蓝牙同步一样，先确认通道可用再读入轨迹。
     let _ = tx.send(UiEvent::Phase(Phase::Preflight));
+    preflight(cfg, tx, cancel).await?;
     let sinks = build_sinks(cfg, tx, cancel).await?;
     let _ = tx.send(UiEvent::ChannelList(
         sinks.iter().map(|s| s.name().to_string()).collect(),
@@ -1258,96 +1258,72 @@ async fn import_inner(
         LogLevel::Info,
         tr!("解析 {} 个文件...", "parsing {} files...", paths.len()),
     ));
-    let mut ok = 0usize;
+    // 先建立轻量索引，再按轨迹时间上传。两次解析避免把整批轨迹留在内存里。
+    let mut files = Vec::new();
     let mut bad = 0usize;
-    let mut total = 0usize;
-    for (i, path) in paths.iter().enumerate() {
+    for (i, path) in paths.into_iter().enumerate() {
         if cancelled(cancel) {
             return Err(CANCELLED.to_string());
         }
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("?")
-            .to_string();
-        let p = path.clone();
-        let out = tokio::task::spawn_blocking(move || crate::racebox::import::load(&p)).await;
-        match out {
-            Ok(Ok(track)) => {
-                let start_ms = unix_ms_of(track.start_utc);
-                let records = crate::racebox::records_from_points(&track.points, start_ms);
-                if records.is_empty() {
-                    bad += 1;
-                    let _ = tx.send(UiEvent::SessionInfo {
-                        index: i as u32 + 1,
-                        name,
-                        records: 0,
-                        ok: false,
-                        detail: t!("没有有效轨迹点", "no usable track point").to_string(),
-                    });
-                    continue;
-                }
-                total += records.len();
-                let _ = tx.send(UiEvent::Phase(Phase::Uploading));
-                let _ = tx.send(UiEvent::UploadProgress {
-                    uploaded: counters.uploaded.load(Ordering::SeqCst),
-                    total,
-                });
-                let flush = SessionFlush {
-                    device: name.clone(),
-                    sync_id,
-                    imp_stamp: imp_stamp.clone(),
-                    records,
-                    session_index: i as u32 + 1,
-                    duration_secs: track.duration_secs,
-                    sync_offset: 0,
-                    sync_total_upper: total,
-                    sync_received_total: total,
-                    sync_final: true,
-                    display: Some(name),
-                };
-                let result = match spawn_flush(
-                    cfg.clone(),
-                    sinks.clone(),
-                    tx.clone(),
-                    counters.clone(),
-                    cancel.clone(),
-                    flush,
-                ) {
-                    Some(handle) => matches!(handle.await, Ok(true)),
-                    None => false,
-                };
-                if result {
-                    ok += 1;
-                } else {
-                    bad += 1;
-                }
-                let _ = tx.send(UiEvent::Phase(Phase::Parsing));
-            }
-            Ok(Err(e)) => {
-                bad += 1;
-                let _ = tx.send(UiEvent::Log(
-                    LogLevel::Error,
-                    tr!("解析 {name} 失败: {e}", "failed to parse {name}: {e}"),
-                ));
-                let _ = tx.send(UiEvent::SessionInfo {
-                    index: i as u32 + 1,
-                    name,
-                    records: 0,
-                    ok: false,
-                    detail: e,
-                });
-            }
-            Err(e) => {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_owned();
+        match load_import_track(path.clone()).await {
+            Ok(track) => files.push((track.start_utc, path, name, track.points.len())),
+            Err(detail) => {
                 bad += 1;
                 let _ = tx.send(UiEvent::SessionInfo {
-                    index: i as u32 + 1,
-                    name,
-                    records: 0,
-                    ok: false,
-                    detail: format!("{e}"),
+                    index: i as u32 + 1, name, records: 0, ok: false, detail,
                 });
             }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total: usize = files.iter().map(|file| file.3).sum();
+    let file_count = files.len();
+    let mut ok = 0usize;
+    let mut offset = 0usize;
+    let device = cfg.last_device_name.as_deref().unwrap_or("Local files");
+    if file_count > 0 {
+        let _ = tx.send(UiEvent::Phase(Phase::Uploading));
+        let _ = tx.send(UiEvent::UploadProgress { uploaded: 0, total });
+    }
+    for (i, (start, path, name, count)) in files.into_iter().enumerate() {
+        if cancelled(cancel) {
+            return Err(CANCELLED.to_string());
+        }
+        let track = load_import_track(path).await?;
+        // 中途变动会使已经发出的 RBX2 总数失效，停止这轮，避免发送错误的末批。
+        if track.start_utc != start || track.points.len() != count {
+            let e = t!("文件在导入期间发生变化", "file changed during import");
+            return Err(tr!("解析 {name} 失败: {e}", "failed to parse {name}: {e}"));
+        }
+        let records = crate::racebox::records_from_points(&track.points, unix_ms_of(start));
+        if records.len() != count {
+            return Err(t!("没有有效轨迹点", "no usable track point").to_string());
+        }
+        let flush = SessionFlush {
+            device: device.to_owned(),
+            sync_id,
+            imp_stamp: imp_stamp.clone(),
+            records,
+            session_index: i as u32 + 1,
+            duration_secs: track.duration_secs,
+            sync_offset: offset,
+            sync_total_upper: total,
+            sync_received_total: total,
+            sync_final: i + 1 == file_count,
+            display: Some(name),
+        };
+        offset += count;
+        let result = match spawn_flush(
+            cfg.clone(), sinks.clone(), tx.clone(), counters.clone(), cancel.clone(), flush,
+        ) {
+            Some(handle) => matches!(handle.await, Ok(true)),
+            None => false,
+        };
+        if result {
+            ok += 1;
+        } else {
+            bad += 1;
         }
     }
     if total == 0 {
@@ -1374,6 +1350,12 @@ async fn import_inner(
         bad,
         total
     ))
+}
+
+async fn load_import_track(path: PathBuf) -> Result<crate::racebox::import::ImportedTrack, String> {
+    tokio::task::spawn_blocking(move || crate::racebox::import::load(&path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// (年, 月, 日, 时, 分, 秒) -> UTC 毫秒。解析结果只给了拆分好的字段。

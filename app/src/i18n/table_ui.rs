@@ -9,6 +9,7 @@
 use super::table::{row, Row};
 
 pub const ROWS: &[Row] = &[
+    row("文件在导入期间发生变化", "file changed during import", "インポート中にファイルが変更されました", "가져오는 중 파일이 변경되었습니다", "O ficheiro foi alterado durante a importação", "El archivo cambió durante la importación", "Файл изменился во время импорта", "Le fichier a changé pendant l’importation", "Datei wurde während des Imports geändert", "Il file è cambiato durante l’importazione"),
     row("PG数据库", "PG database", "PG データベース", "PG 데이터베이스", "Banco de dados PG", "Base de datos PG", "База данных PG", "Base PG", "PG-Datenbank", "Database PG"),
     row("电量", "Battery", "バッテリー", "배터리", "Bateria", "Batería", "Заряд", "Batterie", "Akku", "Batteria"),
     row("请充电", "Please charge the device", "充電してください", "기기를 충전하세요", "Carregue o dispositivo", "Carga el dispositivo", "Зарядите устройство", "Rechargez l’appareil", "Gerät bitte laden", "Ricarica il dispositivo"),
