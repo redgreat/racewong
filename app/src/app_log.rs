@@ -69,14 +69,11 @@ pub fn init() {
     log::set_max_level(log::LevelFilter::Info);
 }
 
-pub fn ui(level: &str, message: &str) {
+pub fn ui(timestamp: &str, level: &str, message: &str) {
     let Some(tx) = TX.get() else { return };
     send(
         tx,
-        format!(
-            "{} [UI/{level}] {message}\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-        ),
+        format!("{timestamp} [UI/{level}] {message}\n"),
     );
 }
 

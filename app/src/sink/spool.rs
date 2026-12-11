@@ -102,7 +102,7 @@ pub async fn replay(
         return;
     }
     let total = json_files.len();
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         tr!(
             "发现 {total} 个待重传的本地缓存文件，开始后台补传",
@@ -112,7 +112,7 @@ pub async fn replay(
     let mut done = 0usize;
     for json_path in json_files {
         if cancel.load(Ordering::SeqCst) {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Warn,
                 tr!(
                     "已取消，剩余 {} 个缓存文件留到下次启动再传",
@@ -128,7 +128,7 @@ pub async fn replay(
             continue;
         }
         let Some(session) = read_session(&json_path) else {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Error,
                 tr!(
                     "缓存文件损坏，已跳过: {}",
@@ -151,7 +151,7 @@ pub async fn replay(
                 cancel,
                 super::REPLAY_ATTEMPTS,
                 |attempt, e, delay| {
-                    let _ = tx.send(UiEvent::Log(
+                    let _ = tx.send(UiEvent::log(
                         LogLevel::Warn,
                         tr!(
                             "补传 {} 失败，{} 秒后重试（第 {}/{} 次）: {}",
@@ -176,7 +176,7 @@ pub async fn replay(
             None => {
                 let _ = std::fs::remove_file(&json_path);
                 let _ = std::fs::remove_file(&bin_path);
-                let _ = tx.send(UiEvent::Log(
+                let _ = tx.send(UiEvent::log(
                     LogLevel::Success,
                     tr!(
                         "补传成功 {done}/{total}: {} ({} 条)",
@@ -187,7 +187,7 @@ pub async fn replay(
                 ));
             }
             Some(e) => {
-                let _ = tx.send(UiEvent::Log(
+                let _ = tx.send(UiEvent::log(
                     LogLevel::Error,
                     tr!(
                         "补传失败 {}: {e}",

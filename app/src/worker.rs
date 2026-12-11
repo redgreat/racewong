@@ -101,9 +101,10 @@ pub enum NoticeTarget {
 pub enum UiEvent {
     Battery(u8),
     Phase(Phase),
-    Log(LogLevel, String),
+    Log(chrono::DateTime<chrono::Local>, LogLevel, String),
     /// 需要用户在同步页立刻看到的结果（测试连接、任务完成情况等）。
     Notice {
+        at: chrono::DateTime<chrono::Local>,
         target: NoticeTarget,
         level: LogLevel,
         msg: String,
@@ -156,11 +157,18 @@ pub enum UiEvent {
     /// 手动补传本地缓存跑完了（结果卡里那个「立即重传」按钮用它收起转圈）。
     ReplayDone,
     Finished {
+        at: chrono::DateTime<chrono::Local>,
         ok: bool,
         summary: String,
         /// 是否为用户主动取消（用来在界面上显示“已取消”而不是“失败”）。
         cancelled: bool,
     },
+}
+
+impl UiEvent {
+    pub fn log(level: LogLevel, message: String) -> Self {
+        Self::Log(chrono::Local::now(), level, message)
+    }
 }
 
 /// 一次任务结束后的统计：下载条数、成功上传条数、内存清理结果。
@@ -330,7 +338,7 @@ fn spawn_flush(
                         if silent.load(Ordering::SeqCst) {
                             return;
                         }
-                        let _ = tx_progress.send(UiEvent::Log(
+                        let _ = tx_progress.send(UiEvent::log(
                             LogLevel::Warn,
                             tr!(
                                 "第{}段 {} 上传失败，{} 秒后重试（第 {}/{} 次）: {}",
@@ -352,7 +360,7 @@ fn spawn_flush(
                     }
                     Err(e) => {
                         ch.failed.fetch_add(total, Ordering::SeqCst);
-                        let _ = tx_progress.send(UiEvent::Log(
+                        let _ = tx_progress.send(UiEvent::log(
                             LogLevel::Error,
                             tr!(
                                 "第{}段 {} 上传失败: {}",
@@ -408,7 +416,7 @@ fn spawn_flush(
         if !ok && cfg.spool_on_failure {
             match spool::write_session(session.as_ref()) {
                 Ok(path) => {
-                    let _ = tx.send(UiEvent::Log(
+                    let _ = tx.send(UiEvent::log(
                         LogLevel::Warn,
                         tr!(
                             "已写入本地缓存: {}",
@@ -419,7 +427,7 @@ fn spawn_flush(
                     detail.push_str(t!("，已转本地缓存", ", saved to local cache"));
                 }
                 Err(e) => {
-                    let _ = tx.send(UiEvent::Log(
+                    let _ = tx.send(UiEvent::log(
                         LogLevel::Error,
                         tr!("本地缓存写入失败: {e}", "failed to write local cache: {e}"),
                     ));
@@ -463,7 +471,7 @@ async fn preflight(
         return Ok(());
     }
     let _ = tx.send(UiEvent::Phase(Phase::Preflight));
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         tr!(
             "开始同步前先检测 PostgreSQL 连通性...",
@@ -481,7 +489,7 @@ async fn preflight(
             PREFLIGHT_TIMEOUT.as_secs()
         )),
         Ok(Ok(detail)) => {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Success,
                 tr!(
                     "PostgreSQL 可用（{detail}）",
@@ -521,7 +529,7 @@ async fn build_sinks(
                     "MQTT 通道不可用，已停止本次同步: {e}",
                     "MQTT channel unavailable, sync aborted: {e}"
                 );
-                let _ = tx.send(UiEvent::Log(LogLevel::Error, msg.clone()));
+                let _ = tx.send(UiEvent::log(LogLevel::Error, msg.clone()));
                 return Err(msg);
             }
         }
@@ -538,7 +546,7 @@ async fn build_sinks(
                 cfg.last_device_name.as_deref(),
             )));
         } else {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Warn,
                 t!(
                     "已开启 RaceBox 云上传，但账号还没登录，本次跳过",
@@ -598,7 +606,7 @@ async fn query_status(
             match packet.id {
                 protocol::MSG_STATUS => {
                     if let Some(status) = protocol::parse_status(&packet.payload) {
-                        let _ = tx.send(UiEvent::Log(
+                        let _ = tx.send(UiEvent::log(
                             LogLevel::Info,
                             tr!(
                                 "设备状态: 录制={} 内存={}% 已存{}/{}条",
@@ -617,7 +625,7 @@ async fn query_status(
                     }
                 }
                 protocol::MSG_NACK => {
-                    let _ = tx.send(UiEvent::Log(
+                    let _ = tx.send(UiEvent::log(
                         LogLevel::Warn,
                         t!("设备不支持状态查询", "device does not support status query")
                             .to_string(),
@@ -641,7 +649,7 @@ async fn erase_memory(
     ble::subscribe(peripheral, tx_char).await?;
     let mut stream = ble::notification_stream(peripheral).await?;
     ble::write_command(peripheral, rx_char, &CMD_ERASE).await?;
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         t!("开始清除设备内存...", "erasing device memory...").to_string(),
     ));
@@ -676,7 +684,7 @@ async fn erase_memory(
                         .payload
                         .starts_with(&[0xFF, protocol::MSG_ERASE_PROGRESS])
                     {
-                        let _ = tx.send(UiEvent::Log(
+                        let _ = tx.send(UiEvent::log(
                             LogLevel::Success,
                             t!("设备内存清除完成", "device memory erased").to_string(),
                         ));
@@ -723,7 +731,7 @@ fn abort_and_spool(
     if cfg.spool_on_failure {
         match spool::write_session(&partial) {
             Ok(_) => {
-                let _ = tx.send(UiEvent::Log(
+                let _ = tx.send(UiEvent::log(
                     LogLevel::Warn,
                     tr!(
                         "已取消：第{}段 {} 条还没上传完，已写入本地缓存，下次启动会自动补传",
@@ -735,7 +743,7 @@ fn abort_and_spool(
                 let _ = tx.send(UiEvent::SpoolPending(spool::pending_count()));
             }
             Err(e) => {
-                let _ = tx.send(UiEvent::Log(
+                let _ = tx.send(UiEvent::log(
                     LogLevel::Error,
                     tr!(
                         "已取消，且本地缓存写入失败（这部分数据丢失）: {e}",
@@ -745,7 +753,7 @@ fn abort_and_spool(
             }
         }
     } else {
-        let _ = tx.send(UiEvent::Log(
+        let _ = tx.send(UiEvent::log(
             LogLevel::Warn,
             tr!(
                 "已取消：第{}段 {} 条还没上传，且未开启“失败写本地缓存”，这部分数据已丢弃",
@@ -772,7 +780,7 @@ async fn download_and_upload(
     let mut stream = ble::notification_stream(peripheral).await?;
     ble::write_command(peripheral, rx_char, &CMD_DOWNLOAD).await?;
     let _ = tx.send(UiEvent::Phase(Phase::Downloading));
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         tr!(
             "正在从设备 {device} 下载数据...",
@@ -839,7 +847,7 @@ async fn download_and_upload(
             match packet.id {
                 protocol::MSG_DOWNLOAD_START => {
                     total_upper = u32le(&packet.payload) as usize;
-                    let _ = tx.send(UiEvent::Log(
+                    let _ = tx.send(UiEvent::log(
                         LogLevel::Info,
                         tr!(
                             "设备报告约 {total_upper} 条记录",
@@ -966,7 +974,7 @@ async fn download_and_upload(
             Ok(false) => failures += 1,
             Err(e) => {
                 failures += 1;
-                let _ = tx.send(UiEvent::Log(
+                let _ = tx.send(UiEvent::log(
                     LogLevel::Error,
                     tr!("上传任务执行失败: {e}", "upload task failed: {e}"),
                 ));
@@ -1056,7 +1064,7 @@ async fn run_inner(
         address: device_address.clone(),
         name: device_name.clone(),
     });
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         tr!(
             "已找到设备: {} ({device_address})",
@@ -1082,7 +1090,7 @@ async fn run_inner(
         ble::disconnect(&peripheral).await;
         return Err(CANCELLED.to_string());
     }
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Success,
         t!("设备已连接", "device connected").to_string(),
     ));
@@ -1139,7 +1147,7 @@ async fn run_inner(
                     result.records,
                     result.skipped
                 );
-                let _ = tx.send(UiEvent::Log(LogLevel::Success, summary.clone()));
+                let _ = tx.send(UiEvent::log(LogLevel::Success, summary.clone()));
                 let mut erased = None;
                 let out = if cfg.auto_erase && result.failures == 0 {
                     let _ = tx.send(UiEvent::Phase(Phase::Erasing));
@@ -1204,27 +1212,30 @@ pub async fn run_import(
     let result = import_inner(&cfg, paths, &tx, &cancel).await;
     match result {
         Ok(summary) => {
-            let _ = tx.send(UiEvent::Log(LogLevel::Success, summary.clone()));
+            let _ = tx.send(UiEvent::log(LogLevel::Success, summary.clone()));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: true,
                 summary,
                 cancelled: false,
             });
         }
         Err(e) if e == CANCELLED => {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Warn,
                 t!("任务已被用户取消", "task cancelled by user").to_string(),
             ));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: false,
                 summary: t!("已取消", "Cancelled").to_string(),
                 cancelled: true,
             });
         }
         Err(e) => {
-            let _ = tx.send(UiEvent::Log(LogLevel::Error, e.clone()));
+            let _ = tx.send(UiEvent::log(LogLevel::Error, e.clone()));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: false,
                 summary: e,
                 cancelled: false,
@@ -1254,7 +1265,7 @@ async fn import_inner(
     let imp_stamp = uuid::Uuid::new_v4().to_string();
 
     let _ = tx.send(UiEvent::Phase(Phase::Parsing));
-    let _ = tx.send(UiEvent::Log(
+    let _ = tx.send(UiEvent::log(
         LogLevel::Info,
         tr!("解析 {} 个文件...", "parsing {} files...", paths.len()),
     ));
@@ -1377,7 +1388,7 @@ pub async fn run_replay(cfg: Arc<Config>, tx: UnboundedSender<UiEvent>, cancel: 
     let sinks = match build_sinks(&cfg, &tx, &cancel).await {
         Ok(s) => s,
         Err(e) => {
-            let _ = tx.send(UiEvent::Log(LogLevel::Error, e));
+            let _ = tx.send(UiEvent::log(LogLevel::Error, e));
             let _ = tx.send(UiEvent::ReplayDone);
             return;
         }
@@ -1397,27 +1408,30 @@ pub async fn run_sync(
     let result = run_inner(&cfg, mode, &tx, &cancel).await;
     match result {
         Ok(summary) => {
-            let _ = tx.send(UiEvent::Log(LogLevel::Success, summary.clone()));
+            let _ = tx.send(UiEvent::log(LogLevel::Success, summary.clone()));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: true,
                 summary,
                 cancelled: false,
             });
         }
         Err(e) if e == CANCELLED => {
-            let _ = tx.send(UiEvent::Log(
+            let _ = tx.send(UiEvent::log(
                 LogLevel::Warn,
                 t!("任务已被用户取消", "task cancelled by user").to_string(),
             ));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: false,
                 summary: t!("已取消", "Cancelled").to_string(),
                 cancelled: true,
             });
         }
         Err(e) => {
-            let _ = tx.send(UiEvent::Log(LogLevel::Error, e.clone()));
+            let _ = tx.send(UiEvent::log(LogLevel::Error, e.clone()));
             let _ = tx.send(UiEvent::Finished {
+                at: chrono::Local::now(),
                 ok: false,
                 summary: e,
                 cancelled: false,

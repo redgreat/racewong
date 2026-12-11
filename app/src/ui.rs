@@ -249,7 +249,7 @@ pub struct App {
     cancel_requested: bool,
     /// 关于弹窗里的应用图标纹理（懒加载）。
     about_icon: Option<egui::TextureHandle>,
-    logs: Vec<(LogLevel, String)>,
+    logs: Vec<(String, LogLevel, String)>,
     sessions: Vec<SessionRow>,
     phase: Phase,
     device_name: String,
@@ -278,6 +278,7 @@ pub struct App {
     /// 各阶段累计耗时（阶段 -> 秒）。
     phase_times: Vec<(Phase, Duration)>,
     last_summary: String,
+    sync_completed_at: Option<chrono::DateTime<chrono::Local>>,
     mqtt_probe: Option<crate::sink::mqtt::MqttSink>,
     cancel_flag: Arc<AtomicBool>,
     pg_test: TestState,
@@ -384,6 +385,7 @@ impl App {
             phase_start: None,
             phase_times: Vec::new(),
             last_summary: String::new(),
+            sync_completed_at: None,
             mqtt_probe: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             pg_test: TestState::default(),
@@ -548,8 +550,13 @@ impl App {
     }
 
     fn push_log(&mut self, level: LogLevel, message: String) {
-        crate::app_log::ui(level_name(level), &message);
-        self.logs.push((level, message));
+        self.push_log_at(chrono::Local::now(), level, message);
+    }
+
+    fn push_log_at(&mut self, at: chrono::DateTime<chrono::Local>, level: LogLevel, message: String) {
+        let timestamp = at.format("%Y-%m-%d %H:%M:%S").to_string();
+        crate::app_log::ui(&timestamp, level_name(level), &message);
+        self.logs.push((timestamp, level, message));
         if self.logs.len() > 2000 {
             self.logs.drain(..500);
         }
@@ -613,8 +620,8 @@ impl App {
                         self.phase_start = Some(Instant::now());
                     }
                 }
-                UiEvent::Log(level, msg) => self.push_log(level, msg),
-                UiEvent::Notice { target, level, msg } => {
+                UiEvent::Log(at, level, msg) => self.push_log_at(at, level, msg),
+                UiEvent::Notice { at, target, level, msg } => {
                     // 连接测试的结果只回写到设置页对应的卡片里，不往首页冒
                     match target {
                         NoticeTarget::Pg => {
@@ -628,7 +635,7 @@ impl App {
                             self.mqtt_test.result = msg.clone();
                         }
                     }
-                    self.push_log(level, msg);
+                    self.push_log_at(at, level, msg);
                 }
                 UiEvent::Battery(percent) => self.battery = Some(percent),
                 UiEvent::DeviceFound { name, address } => {
@@ -709,6 +716,7 @@ impl App {
                 }
                 UiEvent::RunStats(stats) => self.run_stats = Some(stats),
                 UiEvent::Finished {
+                    at,
                     ok,
                     summary,
                     cancelled,
@@ -716,6 +724,9 @@ impl App {
                     self.close_phase();
                     self.running = false;
                     self.cancel_requested = false;
+                    if self.current_mode == Some(RunMode::Sync) {
+                        self.sync_completed_at = (ok && !cancelled).then_some(at);
+                    }
                     self.phase = if cancelled {
                         Phase::Cancelled
                     } else if ok {
@@ -1200,6 +1211,7 @@ impl App {
                 }
             };
             let _ = tx.send(UiEvent::Notice {
+                at: chrono::Local::now(),
                 target: NoticeTarget::Pg,
                 level,
                 msg,
@@ -1229,6 +1241,7 @@ impl App {
             match crate::sink::mqtt::MqttSink::new(cfg.clone(), None).await {
                 Ok(sink) => {
                     let _ = tx.send(UiEvent::Notice {
+                        at: chrono::Local::now(),
                         target: NoticeTarget::Mqtt,
                         level: LogLevel::Success,
                         msg: tr!(
@@ -1244,6 +1257,7 @@ impl App {
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::Notice {
+                        at: chrono::Local::now(),
                         target: NoticeTarget::Mqtt,
                         level: LogLevel::Error,
                         msg: tr!("MQTT 连接失败: {e}", "MQTT connection failed: {e}"),
@@ -1645,6 +1659,14 @@ impl App {
                     ui.add_space(3.0);
                     ui.colored_label(p.muted, &device_line);
                 }
+                if self.current_mode == Some(RunMode::Sync) && self.phase == Phase::Done {
+                    if let Some(at) = &self.sync_completed_at {
+                        ui.colored_label(
+                            p.muted,
+                            format!("{}  {}", t!("同步完成时间", "Sync completed at"), at.format("%Y-%m-%d %H:%M:%S")),
+                        );
+                    }
+                }
 
                 // ---------- ① 结论横幅：放最上面 ----------
                 // 跑完第一眼要看的是「成没成」，条数、耗时这些明细排在它后面。
@@ -1931,7 +1953,7 @@ impl App {
                     let notice = match &event {
                         UiEvent::Finished { ok: true, .. }
                             if matches!(downloaded, Some(0..=4)) => None,
-                        UiEvent::Finished { ok, summary, cancelled: false } => Some((
+                        UiEvent::Finished { ok, summary, cancelled: false, .. } => Some((
                             if *ok {
                                 t!("RaceBox 任务完成", "RaceBox task completed")
                             } else {
@@ -2863,11 +2885,29 @@ impl App {
                 if self.logs.is_empty() {
                     style::hint(ui, p, t!("暂无日志", "No log entries yet"));
                 }
-                for (level, message) in &self.logs {
-                    ui.horizontal(|ui| {
+                let time_font = egui::TextStyle::Monospace.resolve(ui.style());
+                let time_width = ui.fonts(|fonts| {
+                    fonts.layout_no_wrap("0000-00-00 00:00:00".into(), time_font.clone(), p.muted).size().x
+                });
+                for (timestamp, level, message) in &self.logs {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(time_width + 8.0, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_width(time_width + 8.0);
+                                ui.label(egui::RichText::new(timestamp).font(time_font.clone()).color(p.muted));
+                            },
+                        );
                         let color = p.level_color(*level).unwrap_or(p.muted);
-                        style::level_badge(ui, p, Palette::level_tag(*level), color);
-                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(48.0, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_width(48.0);
+                                style::level_badge(ui, p, Palette::level_tag(*level), color);
+                            },
+                        );
                         match p.level_color(*level) {
                             Some(c) => ui.colored_label(c, message.as_str()),
                             None => ui.label(message.as_str()),
