@@ -6,13 +6,41 @@ pub const CMD_STATUS: [u8; 8] = [0xB5, 0x62, 0xFF, 0x22, 0x00, 0x00, 0x21, 0x62]
 pub const CMD_DOWNLOAD: [u8; 8] = [0xB5, 0x62, 0xFF, 0x23, 0x00, 0x00, 0x22, 0x65];
 pub const CMD_ERASE: [u8; 8] = [0xB5, 0x62, 0xFF, 0x24, 0x00, 0x00, 0x23, 0x68];
 
+/// 停止独立录制：0xFF 0x25（Recording Configuration）的 12 字节配置，
+/// 首字节 Enable=0 即停止，协议规定此时其余字节被设备忽略，这里全填 0。
+/// 官方协议 rev 8 的 §Standalone Recording Configuration。
+pub const CMD_STOP_RECORDING: [u8; 20] = [
+    0xB5, 0x62, 0xFF, 0x25, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x30, 0xC3,
+];
+
 pub const SYNC1: u8 = 0xB5;
 pub const SYNC2: u8 = 0x62;
 pub const CLASS_FF: u8 = 0xFF;
 
+/// 构造任意 0xFF 类命令（UBX 帧 + Fletcher 校验），供解锁等动态 payload 命令使用。
+pub fn build_command(id: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u16;
+    let mut v = Vec::with_capacity(payload.len() + 8);
+    v.extend_from_slice(&[SYNC1, SYNC2, CLASS_FF, id, len as u8, (len >> 8) as u8]);
+    v.extend_from_slice(payload);
+    let (mut ck_a, mut ck_b) = (0u8, 0u8);
+    for &b in &v[2..] {
+        ck_a = ck_a.wrapping_add(b);
+        ck_b = ck_b.wrapping_add(ck_a);
+    }
+    v.push(ck_a);
+    v.push(ck_b);
+    v
+}
+
 pub const MSG_DOWNLOAD_START: u8 = 0x23;
 pub const MSG_RECORD_HISTORY: u8 = 0x21;
 pub const MSG_RECORD_LIVE: u8 = 0x01;
+/// 录制配置 / 开始-停止（0xFF 0x25），既作命令也作状态/配置查询。
+pub const MSG_REC_CONFIG: u8 = 0x25;
+/// 内存安全锁解锁（0xFF 0x30），payload 为 4 字节 UInt32 安全码。
+pub const MSG_MEM_UNLOCK: u8 = 0x30;
 
 /// 实时帧的电量不依赖 GPS 定位，最高位是充电标志。
 pub fn live_battery(payload: &[u8]) -> Option<u8> {
@@ -67,7 +95,10 @@ pub struct Packet {
 pub struct DeviceStatus {
     pub recording: bool,
     pub memory_level: u8,
+    /// bit0：是否启用了内存安全锁。
     pub security_enabled: bool,
+    /// bit1：内存是否已解锁（每次新连接都会复位，必须重新解锁）。
+    pub security_unlocked: bool,
     pub stored_messages: u32,
     pub max_messages: u32,
 }
@@ -321,6 +352,7 @@ pub fn parse_status(payload: &[u8]) -> Option<DeviceStatus> {
         recording: payload[0] != 0,
         memory_level: payload[1],
         security_enabled: (payload[2] & 0x01) != 0,
+        security_unlocked: (payload[2] & 0x02) != 0,
         stored_messages: u32le(&payload[4..8]),
         max_messages: u32le(&payload[8..12]),
     })
@@ -519,7 +551,53 @@ mod tests {
         assert!(status.recording);
         assert_eq!(status.memory_level, 42);
         assert!(status.security_enabled);
+        // bit1 未置位：安全锁已启用但本次连接还没解锁，此时下载/擦除/停止录制都会被 NACK。
+        assert!(!status.security_unlocked);
         assert_eq!(status.stored_messages, 16);
         assert_eq!(status.max_messages, 256);
+
+        let mut unlocked = payload;
+        unlocked[2] = 0x03;
+        assert!(parse_status(&unlocked).unwrap().security_unlocked);
+    }
+
+    #[test]
+    fn stop_recording_command_matches_rev8() {
+        // 0xFF 0x25 的 12 字节配置：Enable=0 停止，其余字节设备忽略。
+        let built = build_command(MSG_REC_CONFIG, &[0u8; 12]);
+        assert_eq!(built.as_slice(), CMD_STOP_RECORDING.as_slice());
+        assert!(checksum_ok(&CMD_STOP_RECORDING));
+        assert_eq!(CMD_STOP_RECORDING[3], MSG_REC_CONFIG);
+        assert_eq!(u16::from_le_bytes([CMD_STOP_RECORDING[4], CMD_STOP_RECORDING[5]]), 12);
+        assert_eq!(CMD_STOP_RECORDING[6], 0);
+
+        let mut reader = FrameReader::new();
+        reader.push(&CMD_STOP_RECORDING);
+        let packet = reader.next_packet().unwrap();
+        assert_eq!(packet.class, CLASS_FF);
+        assert_eq!(packet.id, MSG_REC_CONFIG);
+        assert_eq!(packet.payload, vec![0u8; 12]);
+    }
+
+    #[test]
+    fn build_command_matches_official_rev8_examples() {
+        // 官方 rev 8 文档「Enable standalone recording」示例包。
+        let official_enable = [
+            0xB5, 0x62, 0xFF, 0x25, 0x0C, 0x00, 0x01, 0x00, 0x1F, 0x00, 0x6D, 0x05, 0x1E, 0x00, 0x1E, 0x00,
+            0x2C, 0x01, 0x2B, 0x15,
+        ];
+        assert!(checksum_ok(&official_enable));
+        assert_eq!(
+            build_command(MSG_REC_CONFIG, &official_enable[6..18]).as_slice(),
+            official_enable.as_slice()
+        );
+
+        // 官方 rev 8 文档「Unlock Memory」示例包（安全码 123456）。
+        let official_unlock = [0xB5, 0x62, 0xFF, 0x30, 0x04, 0x00, 0x40, 0xE2, 0x01, 0x00, 0x56, 0x08];
+        assert!(checksum_ok(&official_unlock));
+        assert_eq!(
+            build_command(MSG_MEM_UNLOCK, &123456u32.to_le_bytes()).as_slice(),
+            official_unlock.as_slice()
+        );
     }
 }

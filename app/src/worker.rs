@@ -2,6 +2,7 @@ use crate::ble;
 use crate::config::Config;
 use crate::protocol::{
     self, DeviceStatus, FrameReader, Record, CMD_DOWNLOAD, CMD_ERASE, CMD_STATUS,
+    CMD_STOP_RECORDING, MSG_REC_CONFIG,
 };
 use crate::sink::mqtt::MqttSink;
 use crate::sink::pg::PgSink;
@@ -639,6 +640,188 @@ async fn query_status(
     Ok(None)
 }
 
+/// 内存安全锁解锁（0xFF 0x30，payload 为 4 字节 UInt32 安全码）。
+///
+/// 官方协议 rev 8：锁状态每次新连接都会复位，锁定状态下停止录制、下载、擦除
+/// 都会被 NACK；已解锁或本来没锁时这条命令也会回 ACK（安全码不对也无所谓）。
+async fn unlock_memory(
+    peripheral: &Peripheral,
+    rx_char: &Characteristic,
+    tx_char: &Characteristic,
+    code: u32,
+    tx: &UnboundedSender<UiEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    ble::subscribe(peripheral, tx_char).await?;
+    let mut stream = ble::notification_stream(peripheral).await?;
+    let command = protocol::build_command(protocol::MSG_MEM_UNLOCK, &code.to_le_bytes());
+    ble::write_command(peripheral, rx_char, &command).await?;
+    let _ = tx.send(UiEvent::log(
+        LogLevel::Info,
+        t!("正在发送安全码解锁设备内存...", "sending the security code to unlock device memory...").to_string(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut reader = FrameReader::new();
+    while Instant::now() < deadline {
+        if cancelled(cancel) {
+            return Err(CANCELLED.to_string());
+        }
+        let data = ble::next_notification(&mut stream, Duration::from_secs(3))
+            .await
+            .ok_or_else(|| {
+                t!("安全码错误或设备拒绝解锁", "wrong security code or device refused to unlock").to_string()
+            })?;
+        reader.push(&data);
+        while let Some(packet) = reader.next_packet() {
+            match packet.id {
+                protocol::MSG_ACK => {
+                    if packet.payload.starts_with(&[protocol::CLASS_FF, protocol::MSG_MEM_UNLOCK]) {
+                        let _ = tx.send(UiEvent::log(
+                            LogLevel::Success,
+                            t!("设备内存解锁成功", "device memory unlocked").to_string(),
+                        ));
+                        return Ok(());
+                    }
+                }
+                protocol::MSG_NACK
+                    if packet.payload.starts_with(&[protocol::CLASS_FF, protocol::MSG_MEM_UNLOCK]) =>
+                {
+                    return Err(t!("安全码错误或设备拒绝解锁", "wrong security code or device refused to unlock").to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(t!("安全码错误或设备拒绝解锁", "wrong security code or device refused to unlock").to_string())
+}
+
+/// 停止独立录制并确认设备真的停了，才允许下载（0xFF 0x25 配置命令，Enable=0）。
+///
+/// 官方协议 rev 8：Enable 置 0 时设备忽略其余配置字节并停止录制，回 ACK/NACK。
+/// 停止是异步的，所以 ACK 之后每秒重查一次 0x22 状态，直到 recording=false。
+/// 「状态查询」模式不走这里，行为保持原样。
+async fn stop_and_confirm(
+    peripheral: &Peripheral,
+    rx_char: &Characteristic,
+    tx_char: &Characteristic,
+    tx: &UnboundedSender<UiEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    ble::subscribe(peripheral, tx_char).await?;
+    let mut stream = ble::notification_stream(peripheral).await?;
+    ble::write_command(peripheral, rx_char, &CMD_STOP_RECORDING).await?;
+    let _ = tx.send(UiEvent::log(
+        LogLevel::Info,
+        t!("设备正在录制，已发送停止命令", "device is recording, stop command sent").to_string(),
+    ));
+    let _ = tx.send(UiEvent::log(
+        LogLevel::Info,
+        t!("等待设备停止录制...", "waiting for the device to stop recording...").to_string(),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut reader = FrameReader::new();
+    let mut ack_seen = false;
+    let mut next_probe = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if cancelled(cancel) {
+            return Err(CANCELLED.to_string());
+        }
+        // 设备停止后仍会推 0x01 实时帧，收不到通知也要能继续轮询状态。
+        if let Some(data) = ble::next_notification(&mut stream, Duration::from_secs(1)).await {
+            reader.push(&data);
+            while let Some(packet) = reader.next_packet() {
+                match packet.id {
+                    protocol::MSG_ACK => {
+                        if packet.payload.starts_with(&[protocol::CLASS_FF, MSG_REC_CONFIG]) {
+                            ack_seen = true;
+                        }
+                    }
+                    protocol::MSG_NACK
+                        if packet.payload.starts_with(&[protocol::CLASS_FF, MSG_REC_CONFIG]) =>
+                    {
+                        return Err(t!(
+                            "设备拒绝停止录制（内存可能已加锁）",
+                            "device refused to stop recording (memory may be locked)"
+                        )
+                        .to_string());
+                    }
+                    protocol::MSG_STATUS => {
+                        if let Some(status) = protocol::parse_status(&packet.payload) {
+                            if !status.recording {
+                                let _ = tx.send(UiEvent::log(
+                                    LogLevel::Success,
+                                    t!(
+                                        "设备已停止录制，开始下载",
+                                        "device stopped recording, starting download"
+                                    )
+                                    .to_string(),
+                                ));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ack_seen && Instant::now() >= next_probe {
+            let _ = ble::write_command(peripheral, rx_char, &CMD_STATUS).await;
+            next_probe = Instant::now() + Duration::from_secs(1);
+        }
+    }
+    Err(t!("设备仍在录制，无法下载", "device is still recording, cannot download").to_string())
+}
+
+/// 完整同步下载前的设备状态准备：查状态 → 录制中自动停止 → 确认停止后再下载。
+///
+/// 官方协议里下载被 NACK 的三个原因是「不支持独立录制 / 内存锁定 / 其他操作进行中」，
+/// 实测正在录制也会被固件当成忙而拒绝。这里把能自动处理的一项先处理掉，
+/// 锁定内存则给出明确的提示，不要再让用户看到一句含糊的「设备拒绝下载」。
+async fn prepare_download(
+    cfg: &Arc<Config>,
+    peripheral: &Peripheral,
+    rx_char: &Characteristic,
+    tx_char: &Characteristic,
+    tx: &UnboundedSender<UiEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    // 老设备 / 不支持状态查询时按原来的路径直接下载，不额外阻塞。
+    let Some(mut status) = query_status(peripheral, rx_char, tx_char, tx, cancel).await? else {
+        return Ok(());
+    };
+    // 安全锁状态每次连接都会复位，锁定后停止、下载、擦除都会被 NACK。
+    if status.security_enabled && !status.security_unlocked {
+        let locked = || {
+            t!(
+                "设备内存已加锁，请在设置里填写安全码或在官方 App 中解锁",
+                "device memory is locked; set the security code in Settings or unlock it in the official app"
+            )
+            .to_string()
+        };
+        match cfg.memory_security_code {
+            Some(code) => {
+                unlock_memory(peripheral, rx_char, tx_char, code, tx, cancel).await?;
+                // 解锁后重读一次，确保拿到的是最新状态再决定是否停止录制。
+                if let Some(s) = query_status(peripheral, rx_char, tx_char, tx, cancel).await? {
+                    status = s;
+                }
+                if status.security_enabled && !status.security_unlocked {
+                    return Err(locked());
+                }
+            }
+            None => return Err(locked()),
+        }
+    }
+    if !status.recording {
+        return Ok(());
+    }
+    if !cfg.auto_stop_recording {
+        return Err(t!("设备仍在录制，无法下载", "device is still recording, cannot download").to_string());
+    }
+    stop_and_confirm(peripheral, rx_char, tx_char, tx, cancel).await
+}
+
 async fn erase_memory(
     peripheral: &Peripheral,
     rx_char: &Characteristic,
@@ -1129,6 +1312,9 @@ async fn run_inner(
                 Ok(t!("设备内存已清理", "device memory erased").to_string())
             }
             RunMode::Sync => {
+                // 下载前先把设备状态理顺：忘停录制时自动发停止命令并等确认，
+                // 否则设备会把下载命令 NACK 掉（界面显示「设备拒绝下载」）。
+                prepare_download(cfg, &peripheral, &rx_char, &tx_char, tx, cancel).await?;
                 let result = download_and_upload(
                     cfg,
                     &sinks,

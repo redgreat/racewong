@@ -275,6 +275,13 @@ pub struct Config {
     #[serde(default)]
     pub lang: Lang,
     pub auto_erase: bool,
+    /// 完整同步前若设备仍在录制，先发停止命令并确认停止后再下载。
+    /// 老配置里没有这一项，默认开启以避免「设备拒绝下载」。
+    #[serde(default = "default_true")]
+    pub auto_stop_recording: bool,
+    /// 设备内存安全锁的安全码（None = 未配置）。启用安全锁时每次连接都要解锁。
+    #[serde(default)]
+    pub memory_security_code: Option<u32>,
     pub spool_on_failure: bool,
     pub device_name_filter: String,
     /// 蓝牙扫描超时（秒）。
@@ -322,6 +329,8 @@ impl Default for Config {
             theme: Theme::default(),
             lang: Lang::default(),
             auto_erase: true,
+            auto_stop_recording: true,
+            memory_security_code: None,
             spool_on_failure: true,
             device_name_filter: "RaceBox".to_string(),
             scan_timeout_secs: default_scan_timeout(),

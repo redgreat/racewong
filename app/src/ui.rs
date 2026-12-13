@@ -286,6 +286,8 @@ pub struct App {
     /// 保存 / 放弃等操作的结果：(文字, 等级)。
     action_result: Option<(String, LogLevel)>,
     scan_timeout_buf: String,
+    /// 内存安全码输入框（配置里是 Option<u32>，界面上用字符串缓冲）。
+    security_code_buf: String,
     /// 系统托盘图标：设置成“隐藏到托盘”且创建成功时才有。
     tray: Option<crate::tray::Tray>,
     /// 托盘创建失败的原因（设置页里提示用）。
@@ -344,6 +346,7 @@ impl App {
         let applied_theme = cfg.theme;
         let settings_snapshot = cfg.clone();
         let scan_timeout_buf = cfg.scan_timeout_secs.to_string();
+        let security_code_buf = cfg.memory_security_code.map(|c| c.to_string()).unwrap_or_default();
         let cloud = crate::cloud_ui::CloudState::new(&cfg, window_handle);
         Self {
             cfg,
@@ -392,6 +395,7 @@ impl App {
             mqtt_test: TestState::default(),
             action_result: None,
             scan_timeout_buf,
+            security_code_buf,
             tray: None,
             tray_error: None,
             quit_requested: false,
@@ -542,11 +546,18 @@ impl App {
     }
 
     fn commit_edits(&mut self) {
-        // 连接参数（端口 / 保活）只在弹窗里改，这里只剩页面上那个扫描超时
+        // 连接参数（端口 / 保活）只在弹窗里改，这里只剩扫描超时和内存安全码
         if let Ok(secs) = self.scan_timeout_buf.trim().parse::<u32>() {
             self.cfg.scan_timeout_secs = secs.clamp(10, 120);
         }
         self.scan_timeout_buf = self.cfg.scan_timeout_secs.to_string();
+        let code = self.security_code_buf.trim();
+        self.cfg.memory_security_code = if code.is_empty() { None } else { code.parse::<u32>().ok() };
+        self.security_code_buf = self
+            .cfg
+            .memory_security_code
+            .map(|c| c.to_string())
+            .unwrap_or_default();
     }
 
     fn push_log(&mut self, level: LogLevel, message: String) {
@@ -1091,6 +1102,7 @@ impl App {
     fn discard_edits(&mut self) {
         self.cfg = config::load();
         self.scan_timeout_buf = self.cfg.scan_timeout_secs.to_string();
+        self.security_code_buf = self.cfg.memory_security_code.map(|c| c.to_string()).unwrap_or_default();
         // 关闭行为可能被改过，托盘图标要跟着回退
         self.sync_tray();
         self.action_result = Some((
@@ -2598,6 +2610,13 @@ impl App {
             style::toggle_row(
                 ui,
                 p,
+                t!("同步前自动停止设备录制", "Stop device recording before syncing"),
+                &mut self.cfg.auto_stop_recording,
+            );
+            ui.add_space(12.0);
+            style::toggle_row(
+                ui,
+                p,
                 t!(
                     "上传失败时写入本地缓存，下次启动重传",
                     "Cache failed uploads on disk and replay them on the next launch"
@@ -2614,6 +2633,23 @@ impl App {
                         .horizontal_align(egui::Align::Center),
                 );
                 ui.colored_label(p.muted, t!("秒", "s"));
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(p.muted, t!("内存安全码", "Memory security code"));
+                ui.add_space(10.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.security_code_buf)
+                        .desired_width(120.0)
+                        .password(true),
+                );
+                ui.colored_label(
+                    p.muted,
+                    t!(
+                        "设备启用安全锁时填，留空表示未配置",
+                        "Set this only if the device's memory security is on"
+                    ),
+                );
             });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
