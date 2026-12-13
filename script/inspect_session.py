@@ -25,15 +25,22 @@ def decode(path, show_records=False):
     print(f"文件 {path}")
     print(f"  头长 {hl}  类型 {stype}  记录 {data_len} 字节 / {n_sensor} 条"
           f"  系统 {n_sys}  事件 {n_event}  尾部 {suffix_len}")
-    print(f"  dragMode {b[68]}  ftRollout {b[69]}  目标点 {b[70]}  圣诞树 {b[71]}")
+    modes = {0: "Custom", 1: "SpeedMetric", 3: "DistanceMetric",
+             5: "SpeedImperial", 7: "DistanceImperial"}
+    print(f"  dragMode {b[68]} ({modes.get(b[68], '?')})  ftRollout {b[69]}"
+          f"  目标点 {b[70]}  圣诞树 {b[71]}")
     print(f"  极速 {struct.unpack_from('<h', b, 80)[0] / 100:.2f} km/h  "
           f"跑次 {struct.unpack_from('<H', b, 82)[0]}")
     n = b[70]
+    unit_name = {1: "m", 2: "ft", 3: "mile", 4: "1/x mile", 14: "mph", 15: "km/h"}
+    is_distance = []
     for i in range(n):
         at = 84 + i * 6
         s, e = struct.unpack_from("<HH", b, at)
-        dist = (e, "m") if b[at + 4] & 0x02 else (e, "km/h")
-        print(f"  目标点 {i}: {s} -> {dist[0]} {dist[1]}  flags 0x{b[at + 4]:02x}")
+        flags, units = b[at + 4], b[at + 4] >> 4
+        is_distance.append(bool(flags & 0x02))
+        print(f"  目标点 {i}: {s} -> {e} {unit_name.get(units, f'unit{units}')}"
+              f"  flags 0x{flags:02x}{' (距离)' if flags & 0x02 else ''}")
     at = 84 + n * 6
     best = struct.unpack_from(f"<{n}i", b, at)
     at += n * 4
@@ -95,8 +102,10 @@ def decode(path, show_records=False):
         print(f"    最后一条系统记录：记录{last['rec']} 电量{last['batt']}% "
               f"卫星{last['siv']} 水平精度{last['hacc']:.2f} m")
     for e in events:
+        tail = (f"末速{e['tail'] / 100:.2f}kph" if e["sp"] < n and is_distance[e["sp"]]
+                else f"距离{e['tail']}m")
         print(f"    事件 记录{e['rec']:>6} 目标点{e['sp']} 成绩{e['time'] / 1000:7.3f}s "
-              f"坡度{e['slope'] / 10:5.1f}% 起点{e['si']:>5} 条数{e['n']:>5} 尾{float(e['tail']):.0f}")
+              f"坡度{e['slope'] / 10:5.1f}% 起点{e['si']:>5} 条数{e['n']:>5} {tail}")
 
     # ---- 尾部 ----
     suf = b[hl + data_len:hl + data_len + suffix_len]
@@ -111,7 +120,9 @@ def decode(path, show_records=False):
             t, sl, si, nn, d = struct.unpack_from("<IhHHH", suf, at)
             at += 12
             if t or nn or d:
-                print(f"      目标点{j}: {t / 1000:.3f}s 坡度{sl / 10:.1f}% 起点{si} 条数{nn} 距离{d}m")
+                secondary = (f"末速{d / 100:.2f}kph" if j < n and is_distance[j]
+                             else f"距离{d}m")
+                print(f"      目标点{j}: {t / 1000:.3f}s 坡度{sl / 10:.1f}% 起点{si} 条数{nn} {secondary}")
         if show_records:
             seg = pts[st:st + nr]
             if seg:

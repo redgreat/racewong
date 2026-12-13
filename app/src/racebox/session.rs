@@ -10,6 +10,9 @@
 //! 类型固定写 **Drag（直线加速）**：我们传的是摩托车 / 汽车的加速数据，
 //! 本来就没有起终点线、没有圈速可言。写成 Track 会让云端去匹配赛道，
 //! 匹配不上（`"No Track"`）的会话在 app 里干脆不显示——等于白传。
+//! 目标点按官方 `DragSessionMode::Custom` 混着写：速度档 0-30/0-60/0-100/0-150 km/h
+//! 加上真机那套距离档 60 ft/100 m/200 m/400 m，成绩行由我们自己按记录流算好
+//! 写进 242 事件和尾部（服务端不重算）。
 //!
 //! **两种类型的头部结构完全不同，不是只改一个类型字节**：
 //! - Track：`Track(88) + TrackConfiguration(128) + 统计(20)`，头长固定 316；
@@ -28,7 +31,7 @@
 //! [header_len .. + data_len)   传感器记录流（键记录 35 字节 / 增量记录 25 字节）
 //! ```
 //!
-//! 尾部事件长度为 0：Drag 不需要圈事件，服务端按记录流自己算加速成绩。
+//! 头部 CRC 和 DataChecksum 都随目标点数量变（详见 `header_len()`）。
 
 use crate::protocol::Record;
 use chrono::{Datelike as _, Timelike as _};
@@ -38,14 +41,24 @@ use crc32fast::hash as crc32;
 ///
 /// 一律写 Drag。云端对 Track 会话会去找起终点线匹配赛道，我们传的会话
 /// 关联的是 `"No Track"`，匹配不上就被归进「未关联赛道」，webapp 的
-/// 赛道列表里看不到。Drag 不要求赛道、也不算圈速，服务端直接出
-/// 0-100 / 0-200 这些加速分析，正是我们要的。
+/// 赛道列表里看不到。Drag 不要求赛道、也不算圈速，服务端按头部目标点
+/// 给出 0-100 kph / 100 m 这些加速分析，正是我们要的。
 const SESSION_TYPE_DRAG: u8 = 0;
 
-/// `DragSessionMode::SpeedMetric`：目标点按「从起始速度加到目标速度」定义。
-const DRAG_MODE_SPEED_METRIC: u8 = 1;
-/// `DeviceUnits::KillometersPerHour`，写在目标点 units 半字节里。
+/// `DragSessionMode::Custom`：目标点由我们自己列，速度型与距离型可以混着放。
+///
+/// 官方 App 的默认自定义目标点就是「60 ft / ¼ mile / 0-100 kph / 100-200 kph」
+/// 这种混合配置（`UserDragSetpointsDatabaseService.GetDefaultDragSetpoints`），
+/// 服务端按每个目标点的 `IsDistance` 位分别算成绩，不要求整组同类。
+/// `SpeedMetric=1` / `DistanceMetric=3` 是整组纯速度 / 纯距离的预设模式，
+/// 我们两种都要，所以只能用 Custom。
+const DRAG_MODE_CUSTOM: u8 = 0;
+/// `DeviceUnits`，写在目标点 flags 的高半字节里（反编译 `RaceBox.Core.Enums`）。
+const UNITS_METERS: u8 = 1;
+const UNITS_FEET: u8 = 2;
 const UNITS_KPH: u8 = 15;
+/// 1 英尺 = 0.3048 米（官方 `RealDistanceInMeters` 的换算系数）。
+const METERS_PER_FOOT: f64 = 0.3048;
 
 /// Drag 专属段的固定部分：SessionMode / FT rollout / 目标点数量 / 圣诞树 /
 /// 首点纬度 / 首点经度 / 极速 / 跑次，共 16 字节。
@@ -55,14 +68,110 @@ const DRAG_PER_SETPOINT: usize = 12;
 /// 传感器类型数量：GPS / GForce / Gyroscope。
 const SENSOR_TYPE_COUNT: usize = 3;
 
-/// 默认加速目标点：(起始速度, 目标速度)，单位 km/h。
+/// 一个加速目标点：速度型（从 A 加到 B km/h）或距离型（跑满 X 米/英尺）。
 ///
-/// 只声明「想算什么」，成绩由我们自己按记录流算好写进尾部/事件（头部那两个字段也要填）。
-/// 一次加速跑同时命中多个目标就记多条。
+/// 头部 6 字节定义：起始速度 u16 + 目标速度或距离 u16 + flags u8 + 保留 u8。
+/// flags：`bit0=已配置 bit1=距离模式 bit2=起始速度用英里 bit4-7=DeviceUnits`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetpointKind {
+    Speed { from_kph: u16, to_kph: u16 },
+    Distance { value: u16, units: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Setpoint {
+    kind: SetpointKind,
+}
+
+impl Setpoint {
+    const fn speed(from_kph: u16, to_kph: u16) -> Self {
+        Self {
+            kind: SetpointKind::Speed { from_kph, to_kph },
+        }
+    }
+
+    const fn is_distance(&self) -> bool {
+        matches!(self.kind, SetpointKind::Distance { .. })
+    }
+
+    const fn units(&self) -> u8 {
+        match self.kind {
+            SetpointKind::Speed { .. } => UNITS_KPH,
+            SetpointKind::Distance { units, .. } => units,
+        }
+    }
+
+    /// 距离目标也可以带起始速度（官方 `StartSpeed` 字段），我们用 0。
+    const fn start_speed(&self) -> u16 {
+        match self.kind {
+            SetpointKind::Speed { from_kph, .. } => from_kph,
+            SetpointKind::Distance { .. } => 0,
+        }
+    }
+
+    const fn end_or_distance(&self) -> u16 {
+        match self.kind {
+            SetpointKind::Speed { to_kph, .. } => to_kph,
+            SetpointKind::Distance { value, .. } => value,
+        }
+    }
+
+    const fn flags(&self) -> u8 {
+        0x01 | (if self.is_distance() { 0x02 } else { 0 }) | (self.units() << 4)
+    }
+
+    /// 距离目标换算成米；速度目标返回 0（不参与距离判定）。
+    fn distance_m(&self) -> f64 {
+        match self.kind {
+            SetpointKind::Speed { .. } => 0.0,
+            SetpointKind::Distance { value, units } => {
+                let factor = if units == UNITS_FEET {
+                    METERS_PER_FOOT
+                } else {
+                    1.0
+                };
+                f64::from(value) * factor
+            }
+        }
+    }
+}
+
+/// 默认目标点：**速度 4 档 + 真机那套 4 个距离档**，共 8 个。
 ///
-/// 选 0-30 / 0-60 / 0-100 / 0-150：市区骑行极速常在 60-80 km/h，只有 0-60 的话
-/// 大部分跑次点进去是空的；0-30 几乎每跑都能命中，详情页才有内容可看。
-const DEFAULT_SETPOINTS_KPH: [(u16, u16); 4] = [(0, 30), (0, 60), (0, 100), (0, 150)];
+/// 之前只有 0-30 / 0-60 / 0-100 / 0-150 km/h，网页版就只有「到多大速度」
+/// 的成绩行；手机 App 上传的会话还有 60 ft / 100 m / 200 m / 400 m，
+/// 因为距离目标几乎每跑都命中，真机跑次才不会出现灰色不可点。
+/// 距离档的 flags 与真机样本一致（60 ft → 0x23，米制 → 0x13）。
+const SETPOINTS: [Setpoint; 8] = [
+    Setpoint::speed(0, 30),
+    Setpoint::speed(0, 60),
+    Setpoint::speed(0, 100),
+    Setpoint::speed(0, 150),
+    Setpoint {
+        kind: SetpointKind::Distance {
+            value: 60,
+            units: UNITS_FEET,
+        },
+    },
+    Setpoint {
+        kind: SetpointKind::Distance {
+            value: 100,
+            units: UNITS_METERS,
+        },
+    },
+    Setpoint {
+        kind: SetpointKind::Distance {
+            value: 200,
+            units: UNITS_METERS,
+        },
+    },
+    Setpoint {
+        kind: SetpointKind::Distance {
+            value: 400,
+            units: UNITS_METERS,
+        },
+    },
+];
 
 /// Drag 会话的头部长度：68 基础 + Drag 段 + 类型表(1+3) + 两个 CRC。
 ///
@@ -70,7 +179,7 @@ const DEFAULT_SETPOINTS_KPH: [(u16, u16); 4] = [(0, 30), (0, 60), (0, 100), (0, 
 /// 算错就是 `Failed to parse session`。
 pub fn header_len() -> usize {
     68 + DRAG_FIXED_LEN
-        + DEFAULT_SETPOINTS_KPH.len() * DRAG_PER_SETPOINT
+        + SETPOINTS.len() * DRAG_PER_SETPOINT
         + 1
         + SENSOR_TYPE_COUNT
         + 8
@@ -397,10 +506,12 @@ const SYSTEM_RECORD_LEN: usize = 8;
 /// 每隔多少条采样写一条系统记录（25 Hz 下约 2 秒，和真机一致）。
 const SYSTEM_RECORD_EVERY: usize = 50;
 
-/// 记录流里的「目标点成绩」记录：`242 + 目标点 + 成绩 + 坡度 + 区间`，共 14 字节。
+/// 记录流里的「目标点成绩」记录：`242 + 目标点 + 成绩 + 坡度 + 区间 + 尾值`，共 14 字节。
 ///
 /// 详情页每个跑次下面的「0-60 kph 19.55」「100 m 15.59」这些行只认这条记录，
 /// 尾部里的同名字段是给服务端汇总用的，不写 242 页面上就只有极速。
+/// 最后一个 u16 按目标点类型变：速度型写加速距离（米），距离型写**末速 km/h ×100**
+/// （官方 `DragEventRecord.ToWriter`，已用反编译 DLL 反射验证）。
 const RECORD_PREFIX_EVENT: u8 = 242;
 const EVENT_RECORD_LEN: usize = 14;
 
@@ -460,7 +571,7 @@ pub fn encode_records(
             out.extend_from_slice(&e.slope_x10.to_le_bytes());
             out.extend_from_slice(&e.start_idx_in_run.to_le_bytes());
             out.extend_from_slice(&e.n_records.to_le_bytes());
-            out.extend_from_slice(&e.distance_m.to_le_bytes());
+            out.extend_from_slice(&e.tail.to_le_bytes());
             next_event += 1;
         }
         if i % SYSTEM_RECORD_EVERY == 0 && p.sats > 0 && p.hacc_m > 0.0 {
@@ -497,7 +608,7 @@ const RUN_SUFFIX_FIXED: usize = 20;
 const RUN_SUFFIX_PER_SETPOINT: usize = 12;
 /// 尾部长度字段只有 u16，跑次太多会溢出。超了就只保留前这么多趟。
 const MAX_RUNS_PER_SESSION: usize = (u16::MAX as usize)
-    / (RUN_SUFFIX_FIXED + DEFAULT_SETPOINTS_KPH.len() * RUN_SUFFIX_PER_SETPOINT);
+    / (RUN_SUFFIX_FIXED + SETPOINTS.len() * RUN_SUFFIX_PER_SETPOINT);
 
 /// 一趟加速跑：记录流里 `[start, end]` 闭区间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,7 +692,8 @@ struct SetpointResult {
     /// `起始 = 跑的 StartRecordIndex + 本值`，再取 `n_records` 条。
     start_idx_in_run: u16,
     n_records: u16,
-    distance_m: u16,
+    /// 242 / 尾部最后一字段：速度型是加速距离（米），距离型是末速 km/h ×100。
+    tail: u16,
     /// 区间最后一条采样在整段里的绝对下标，用来决定 242 记录插在哪。
     end_idx: usize,
 }
@@ -597,21 +709,25 @@ pub struct RunEvent {
     slope_x10: i16,
     start_idx_in_run: u16,
     n_records: u16,
-    distance_m: u16,
+    /// 速度型：加速距离（米）；距离型：末速 km/h ×100。
+    tail: u16,
 }
 
-/// 在一趟里找「从 start_kph 加到 end_kph」的那次穿越。
+/// 在一趟里算一个目标点的成绩。
 ///
-/// 起终点都按速度线性插值补到亚采样精度，和固件的
+/// 速度型找「从 start_kph 加到 end_kph」的那次穿越；距离型从同一起点
+/// 累计 haversine 路程，跑满目标距离时插值出时刻和末速（官方
+/// `DistanceSetpointTracker.CheckTracking` 的等价做法）。
+/// 起终点都按线性插值补到亚采样精度，和固件的
 /// `SubTenthTimeCorrectionMS` / `CreateInterpolated` 等价。
-fn track_setpoint(
-    points: &[TrackPoint],
-    run: &Run,
-    start_kph: f64,
-    end_kph: f64,
-) -> Option<SetpointResult> {
-    let start_th = start_kph * 1000.0 / 3.6;
-    let end_th = end_kph * 1000.0 / 3.6;
+fn track_setpoint(points: &[TrackPoint], run: &Run, sp: &Setpoint) -> Option<SetpointResult> {
+    let start_th = f64::from(sp.start_speed()) * 1000.0 / 3.6;
+    // 速度型的目标写在 EndSpeed 里；距离型的目标距离换算成米。
+    let speed_th = match sp.kind {
+        SetpointKind::Speed { to_kph, .. } => f64::from(to_kph) * 1000.0 / 3.6,
+        SetpointKind::Distance { .. } => 0.0,
+    };
+    let target_m = sp.distance_m();
     // 第 0 条没有「上一条」，固件那边同样处理不了
     let from = run.start.max(1);
     if from > run.end {
@@ -623,6 +739,10 @@ fn track_setpoint(
     let mut start_at = run.start;
     let mut start_ll = (0.0f64, 0.0f64);
     let mut start_alt = 0.0f64;
+    // 距离累计：从插值起点开始，逐段累加，弯道/市区骑行才不会被
+    // 「起点到当前点的直线距离」低估。
+    let mut acc_dist = 0.0f64;
+    let mut prev_ll = start_ll;
     // BLE 下载的数据段常从运动中开始：第一趟的起点前面没有静止采样，
     // 「向上穿越起始速度」这个判定就永远等不到，整趟算不出任何成绩。
     // 实测云端会话里最长的那一趟（4000+ 条、极速 55 km/h）就是这样变成
@@ -633,6 +753,7 @@ fn track_setpoint(
         started = true;
         start_at = 0;
         start_ll = (points[0].lat, points[0].lng);
+        prev_ll = start_ll;
         start_alt = points[0].alt;
     }
     for i in from..=run.end {
@@ -664,27 +785,58 @@ fn track_setpoint(
                     points[i - 1].lng + (points[i].lng - points[i - 1].lng) * frac,
                 );
                 start_alt = points[i - 1].alt + (points[i].alt - points[i - 1].alt) * frac;
+                // 插值起点到本条采样这一小段也算进路程
+                acc_dist = distance_m(start_ll, (points[i].lat, points[i].lng));
+                prev_ll = (points[i].lat, points[i].lng);
             }
             continue;
         }
-        if prev <= end_th && end_th <= new && prev < new {
-            let frac = (end_th - prev) / (new - prev);
-            let end_itow = previous_time + (dt as f64 * frac) as i64;
-            let dist = distance_m(start_ll, (points[i].lat, points[i].lng));
-            let slope = if dist > 0.0 {
-                (points[i].alt - start_alt) * 100.0 / dist
-            } else {
-                0.0
-            };
-            return Some(SetpointResult {
-                time_ms: (end_itow - start_itow).max(0) as u32,
-                slope_x10: i16_of(slope * 10.0),
-                // 起止都相对本跑起点：服务端拿这两个值切成绩区间
-                start_idx_in_run: (start_at - run.start).min(u16::MAX as usize) as u16,
-                n_records: (i - start_at + 1).min(u16::MAX as usize) as u16,
-                distance_m: dist.round().clamp(0.0, u16::MAX as f64) as u16,
-                end_idx: i,
-            });
+        let make = |end_itow: i64, slope: f64, tail: u16, end_idx: usize| SetpointResult {
+            time_ms: (end_itow - start_itow).max(0) as u32,
+            slope_x10: i16_of(slope * 10.0),
+            // 起止都相对本跑起点：服务端拿这两个值切成绩区间
+            start_idx_in_run: (start_at - run.start).min(u16::MAX as usize) as u16,
+            n_records: (end_idx - start_at + 1).min(u16::MAX as usize) as u16,
+            tail,
+            end_idx,
+        };
+        match sp.kind {
+            SetpointKind::Speed { .. } => {
+                if prev <= speed_th && speed_th <= new && prev < new {
+                    let frac = (speed_th - prev) / (new - prev);
+                    let end_itow = previous_time + (dt as f64 * frac) as i64;
+                    let dist = distance_m(start_ll, (points[i].lat, points[i].lng));
+                    let slope = if dist > 0.0 {
+                        (points[i].alt - start_alt) * 100.0 / dist
+                    } else {
+                        0.0
+                    };
+                    let tail = dist.round().clamp(0.0, u16::MAX as f64) as u16;
+                    return Some(make(end_itow, slope, tail, i));
+                }
+            }
+            SetpointKind::Distance { .. } => {
+                let step = distance_m(prev_ll, (points[i].lat, points[i].lng));
+                let dist = acc_dist + step;
+                if dist >= target_m && step > 0.0 {
+                    // 在 i-1 与 i 之间按路程比例插值出命中时刻与末速
+                    let frac = ((target_m - acc_dist) / step).clamp(0.0, 1.0);
+                    let end_itow = previous_time + (dt as f64 * frac) as i64;
+                    let terminal_mmps = prev + (new - prev) * frac;
+                    let tail = (terminal_mmps / 1000.0 * 3.6 * 100.0)
+                        .round()
+                        .clamp(0.0, u16::MAX as f64) as u16;
+                    let end_alt = points[i - 1].alt + (points[i].alt - points[i - 1].alt) * frac;
+                    let slope = if target_m > 0.0 {
+                        (end_alt - start_alt) * 100.0 / target_m
+                    } else {
+                        0.0
+                    };
+                    return Some(make(end_itow, slope, tail, i));
+                }
+                acc_dist = dist;
+                prev_ll = (points[i].lat, points[i].lng);
+            }
         }
     }
     None
@@ -718,7 +870,7 @@ fn encode_run_suffix(
     points: &[TrackPoint],
     runs: &[Run],
 ) -> (Vec<u8>, Vec<i32>, Vec<i16>, Vec<RunEvent>, Vec<Run>) {
-    let n = DEFAULT_SETPOINTS_KPH.len();
+    let n = SETPOINTS.len();
     let mut data: Vec<RunData> = runs
         .iter()
         .map(|run| {
@@ -733,9 +885,9 @@ fn encode_run_suffix(
                 .iter()
                 .map(|p| (p.gx * p.gx + p.gy * p.gy).sqrt())
                 .fold(0.0f64, f64::max);
-            let results = DEFAULT_SETPOINTS_KPH
+            let results = SETPOINTS
                 .iter()
-                .map(|(from, to)| track_setpoint(points, run, *from as f64, *to as f64))
+                .map(|sp| track_setpoint(points, run, sp))
                 .collect();
             RunData {
                 run: *run,
@@ -772,7 +924,7 @@ fn encode_run_suffix(
                     out.extend_from_slice(&r.slope_x10.to_le_bytes());
                     out.extend_from_slice(&r.start_idx_in_run.to_le_bytes());
                     out.extend_from_slice(&r.n_records.to_le_bytes());
-                    out.extend_from_slice(&r.distance_m.to_le_bytes());
+                    out.extend_from_slice(&r.tail.to_le_bytes());
                     events.push(RunEvent {
                         after: r.end_idx,
                         setpoint: si as u8,
@@ -780,7 +932,7 @@ fn encode_run_suffix(
                         slope_x10: r.slope_x10,
                         start_idx_in_run: r.start_idx_in_run,
                         n_records: r.n_records,
-                        distance_m: r.distance_m,
+                        tail: r.tail,
                     });
                     let ms = r.time_ms as i32;
                     if best_run[si] < 0 || ms < best[si] {
@@ -864,9 +1016,9 @@ pub fn encode_session(points: &[TrackPoint], meta: &SessionMeta) -> Option<Vec<u
 
     // ---------- Drag 专属段（68 起）----------
     let first = points[0];
-    h[68] = DRAG_MODE_SPEED_METRIC;
+    h[68] = DRAG_MODE_CUSTOM;
     h[69] = 0; // FtRolloutEnabled
-    h[70] = DEFAULT_SETPOINTS_KPH.len() as u8;
+    h[70] = SETPOINTS.len() as u8;
     h[71] = 0; // 圣诞树：(倒计时 << 4) | 模式
     write_i32(&mut h, 72, i32_of(first.lat * 1e7));
     write_i32(&mut h, 76, i32_of(first.lng * 1e7));
@@ -874,12 +1026,11 @@ pub fn encode_session(points: &[TrackPoint], meta: &SessionMeta) -> Option<Vec<u
     write_u16(&mut h, 82, runs.len().min(u16::MAX as usize) as u16);
 
     let mut at = 68 + DRAG_FIXED_LEN;
-    for (from, to) in DEFAULT_SETPOINTS_KPH {
-        write_u16(&mut h, at, from);
-        write_u16(&mut h, at + 2, to);
-        // flags：bit0 = 已配置，bit1 = 距离模式（关），bit2 = 起始速度用英里（关），
-        // bit4-7 = 单位（15 = km/h）
-        h[at + 4] = 0x01 | (UNITS_KPH << 4);
+    for sp in &SETPOINTS {
+        write_u16(&mut h, at, sp.start_speed());
+        write_u16(&mut h, at + 2, sp.end_or_distance());
+        // bit0 = 已配置，bit1 = 距离模式，bit4-7 = DeviceUnits
+        h[at + 4] = sp.flags();
         h[at + 5] = 0;
         at += 6;
     }
@@ -1046,27 +1197,33 @@ mod tests {
         // 拿恒定速度的样本会连尾部都测不到。
         let pts = acceleration_points();
         let blob = encode_session(&pts, &meta()).expect("非空");
-        let n = DEFAULT_SETPOINTS_KPH.len();
+        let n = SETPOINTS.len();
         let hl = header_len();
         assert_eq!(hl, 96 + n * 12, "Drag 头长应为 96 + 12N");
         assert_eq!(u16::from_le_bytes([blob[4], blob[5]]) as usize, hl);
         assert_eq!(blob[16], 0, "会话类型应为 Drag");
         assert_eq!(blob[17], 7, "IndexInTheDay");
-        assert_eq!(blob[68], DRAG_MODE_SPEED_METRIC);
+        assert_eq!(blob[68], DRAG_MODE_CUSTOM);
         assert_eq!(blob[70] as usize, n, "目标点数量");
 
         // 首点坐标进了头部
         let lat = i32::from_le_bytes([blob[72], blob[73], blob[74], blob[75]]) as f64 / 1e7;
         assert!((lat - pts[0].lat).abs() < 1e-6, "lat {lat}");
 
-        // 每个目标点：已配置 + km/h
-        for (i, (from, to)) in DEFAULT_SETPOINTS_KPH.iter().enumerate() {
+        // 每个目标点：速度档 0xF1（km/h），距离档按官方 DeviceUnits
+        for (i, sp) in SETPOINTS.iter().enumerate() {
             let at = 84 + i * 6;
-            assert_eq!(blob[at + 4], 0xF1, "第 {i} 个目标点的 flags");
-            assert_eq!(u16::from_le_bytes([blob[at], blob[at + 1]]), *from);
-            assert_eq!(u16::from_le_bytes([blob[at + 2], blob[at + 3]]), *to);
+            assert_eq!(blob[at + 4], sp.flags(), "第 {i} 个目标点的 flags");
+            assert_eq!(u16::from_le_bytes([blob[at], blob[at + 1]]), sp.start_speed());
+            assert_eq!(
+                u16::from_le_bytes([blob[at + 2], blob[at + 3]]),
+                sp.end_or_distance()
+            );
         }
-        // 成绩：0-30 / 0-60 / 0-100 都命中，0-150 没跑到
+        assert_eq!(SETPOINTS[4].flags(), 0x23, "60 ft 用 Feet");
+        assert_eq!(SETPOINTS[5].flags(), 0x13, "100 m 用 Meters");
+        // 成绩：0-30 / 0-60 / 0-100 都命中，0-150 没跑到；
+        // acceleration_points 坐标不动，距离档也不会命中
         let br = 84 + n * 6;
         let best: Vec<i32> = (0..n)
             .map(|i| i32::from_le_bytes(blob[br + i * 4..br + i * 4 + 4].try_into().unwrap()))
@@ -1075,7 +1232,7 @@ mod tests {
             best[0] > 0 && best[1] > 0 && best[2] > 0,
             "前三档要有成绩: {best:?}"
         );
-        assert_eq!(best[3], 0, "没到 150 km/h");
+        assert!(best[3..].iter().all(|v| *v == 0), "其余目标点不该命中: {best:?}");
         let rr = br + n * 4;
         for i in 0..n {
             let v = i16::from_le_bytes([blob[rr + i * 2], blob[rr + i * 2 + 1]]);
@@ -1286,6 +1443,110 @@ mod tests {
         pts
     }
 
+    /// 造一段「静止 1 秒 -> 4 秒线性加到 100 km/h -> 匀速 4 秒 -> 静止 1 秒」，
+    /// 坐标按速度积分推进（每 40 ms 走 v×0.04 米），这样距离目标能真命中。
+    /// 总路程约 166 m，能跑进 60 ft / 100 m，跑不进 200 m / 400 m。
+    fn distance_acceleration_points() -> Vec<TrackPoint> {
+        let mut pts = Vec::new();
+        let mut t = 0u32;
+        let mut dist = 0.0f64;
+        let m_per_deg = 111_320.0 * 36.4f64.to_radians().cos();
+        let push = |pts: &mut Vec<TrackPoint>, t: &mut u32, dist: &mut f64, kph: f64| {
+            let mut p = sample(0);
+            p.itow = 500_000_000 + *t;
+            p.speed_mmps = (kph * 1000.0 / 3.6).round() as u32;
+            p.lat = 36.4;
+            p.lng = 120.5 + *dist / m_per_deg;
+            *dist += p.speed_mmps as f64 / 1000.0 * 0.04;
+            pts.push(p);
+            *t += 40;
+        };
+        for _ in 0..25 {
+            push(&mut pts, &mut t, &mut dist, 0.0);
+        }
+        for i in 1..=100 {
+            push(&mut pts, &mut t, &mut dist, i as f64);
+        }
+        for _ in 0..100 {
+            push(&mut pts, &mut t, &mut dist, 100.0);
+        }
+        for _ in 0..25 {
+            push(&mut pts, &mut t, &mut dist, 0.0);
+        }
+        pts
+    }
+
+    /// 真机那套距离目标和速度目标混在一起时，两类的成绩都要算出来，
+    /// 且 242 / 尾部最后一字段在距离模式下必须是末速 km/h ×100。
+    #[test]
+    fn distance_setpoints_score_and_write_terminal_speed() {
+        let pts = distance_acceleration_points();
+        let runs = detect_runs(&pts);
+        let (suffix, best, best_run, events, kept) = encode_run_suffix(&pts, &runs);
+        assert_eq!(kept.len(), 1);
+        // 3 个速度档 + 60 ft + 100 m = 5 条成绩
+        assert!(best[0] > 0 && best[1] > 0 && best[2] > 0, "速度档: {best:?}");
+        assert!(best[4] > 0, "60 ft 要有成绩: {best:?}");
+        assert!(best[5] > 0, "100 m 要有成绩: {best:?}");
+        assert_eq!(best[6], 0, "跑不到 200 m");
+        assert_eq!(best[7], 0, "跑不到 400 m");
+        assert!(best[4] < best[5], "60 ft 早于 100 m");
+        // 100 m：4 秒加速约 55.6 m，再匀速约 1.6 秒，共 5.6 秒左右
+        assert!((best[5] - 5_600).abs() < 600, "100 m 成绩 {best:?}");
+        assert!(best_run.iter().take(6).all(|r| *r == 0 || *r == -1));
+        for i in [0, 1, 2, 4, 5] {
+            assert_eq!(best_run[i], 0, "目标点 {i} 的成绩应归到第 0 跑");
+        }
+
+        let e100 = events.iter().find(|e| e.setpoint == 5).expect("100 m 的 242");
+        let e60 = events.iter().find(|e| e.setpoint == 4).expect("60 ft 的 242");
+        assert_eq!(events.len(), 5, "每命中一个目标点一条 242");
+        // 60 ft 命中时约 58 km/h（4 秒匀加速到 100 km/h，18.288 m 用 2.3 秒），
+        // 绝不是「18 米」这种距离值
+        assert!((e100.tail as i32 - 10_000).abs() < 500, "100 m 末速 {e100:?}");
+        assert!((e60.tail as i32 - 5_800).abs() < 500, "60 ft 末速 {e60:?}");
+        // 尾部同名字段必须与 242 一致
+        let at = RUN_SUFFIX_FIXED + 5 * RUN_SUFFIX_PER_SETPOINT;
+        assert_eq!(
+            u16::from_le_bytes([suffix[at + 10], suffix[at + 11]]),
+            e100.tail,
+            "尾部距离档也要写末速"
+        );
+        // 速度档最后一字段仍是加速距离（米），别被距离模式带偏
+        let at0 = RUN_SUFFIX_FIXED;
+        assert!(
+            u16::from_le_bytes([suffix[at0 + 10], suffix[at0 + 11]]) > 0,
+            "0-30 的尾值应是加速距离"
+        );
+
+        // 完整会话：头部报数、242 里的尾值都要对得上
+        let blob = encode_session(&pts, &meta()).expect("非空");
+        assert_eq!(
+            u32::from_le_bytes([blob[28], blob[29], blob[30], blob[31]]),
+            5,
+            "NumberOfEventRecords"
+        );
+        let hl = header_len();
+        let data_len = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]) as usize;
+        let body = &blob[hl..hl + data_len];
+        let (mut p, mut found) = (0usize, None);
+        while p < body.len() {
+            match body[p] {
+                RECORD_PREFIX_RUN_START => p += RUN_START_RECORD_LEN,
+                RECORD_PREFIX_EVENT => {
+                    if body[p + 1] == 5 {
+                        found = Some(u16::from_le_bytes([body[p + 12], body[p + 13]]));
+                    }
+                    p += EVENT_RECORD_LEN;
+                }
+                RECORD_PREFIX_SYSTEM => p += SYSTEM_RECORD_LEN,
+                RECORD_PREFIX_KEY => p += KEY_RECORD_LEN,
+                _ => p += DELTA_RECORD_LEN,
+            }
+        }
+        assert_eq!(found, Some(e100.tail), "242 的尾值必须是末速×100");
+    }
+
     /// 一趟 0-100：要分出 1 跑，0-30 / 0-60 / 0-100 三档都要算出来。
     ///
     /// 服务端不自己分跑，全靠这些数据，所以这里必须算准。
@@ -1300,7 +1561,7 @@ mod tests {
         assert_eq!(kept.len(), 1, "有成绩的这一趟要保留");
         assert_eq!(
             suffix.len(),
-            RUN_SUFFIX_FIXED + DEFAULT_SETPOINTS_KPH.len() * RUN_SUFFIX_PER_SETPOINT
+            RUN_SUFFIX_FIXED + SETPOINTS.len() * RUN_SUFFIX_PER_SETPOINT
         );
         // 目标点是 0-30 / 0-60 / 0-100 / 0-150，容差 3 个采样（120ms）
         for (i, want) in [(0, 1_160), (1, 2_359), (2, 3_959)] {
@@ -1358,7 +1619,7 @@ mod tests {
         assert_eq!(kept.len(), 2, "碎片跑不写进跑次表");
         assert_eq!(
             suffix.len(),
-            2 * (RUN_SUFFIX_FIXED + DEFAULT_SETPOINTS_KPH.len() * RUN_SUFFIX_PER_SETPOINT)
+            2 * (RUN_SUFFIX_FIXED + SETPOINTS.len() * RUN_SUFFIX_PER_SETPOINT)
         );
         assert_eq!(events.len(), 6, "每趟 3 条 242");
         assert!(best.iter().take(3).all(|v| *v > 0), "前三档要有成绩");
@@ -1441,7 +1702,7 @@ mod tests {
         let run = Run { start: 0, end: 2 };
         // 54 km/h = 15 m/s，在第 0~1 秒正中穿过；72 km/h = 20 m/s，
         // 恰好在第 1 秒命中，因此成绩应是 500 ms，而不是旧实现的 1000 ms。
-        let result = track_setpoint(&pts, &run, 54.0, 72.0).expect("应命中目标速度");
+        let result = track_setpoint(&pts, &run, &Setpoint::speed(54, 72)).expect("应命中目标速度");
         assert_eq!(result.time_ms, 500);
     }
 
@@ -1453,7 +1714,7 @@ mod tests {
                 .rem_euclid(GPS_WEEK_MS) as u32;
             point.speed_mmps = 10_000 + i as u32 * 10_000;
         }
-        let result = track_setpoint(&points, &Run { start: 0, end: 2 }, 54.0, 72.0).unwrap();
+        let result = track_setpoint(&points, &Run { start: 0, end: 2 }, &Setpoint::speed(54, 72)).unwrap();
         assert_eq!(result.time_ms, 500);
         let records = records_from_points(&points, 1_700_000_000_000);
         assert_eq!(records[2].second, records[0].second + 2);
@@ -1473,6 +1734,18 @@ mod tests {
         assert_eq!(points[1].lat, points[0].lat);
         assert_eq!(points[3].lat, moving_lat);
         assert_eq!(points[3].speed_mmps, 400);
+    }
+
+    /// 调试用：把带距离成绩的会话写到临时目录，交给 `racebox-re/probe` 里的
+    /// 官方 `DragSession.Load` 交叉验证。平时不跑（`cargo test -- --ignored`）。
+    #[test]
+    #[ignore]
+    fn dump_distance_session_for_official_parser() {
+        let pts = distance_acceleration_points();
+        let blob = encode_session(&pts, &meta()).expect("非空");
+        let path = std::env::temp_dir().join("racewong-distance-session.bin");
+        std::fs::write(&path, &blob).expect("写出样本");
+        println!("{}", path.display());
     }
 
     #[test]

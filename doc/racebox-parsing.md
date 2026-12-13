@@ -49,7 +49,7 @@ RECORD_SIZE            = 80      // BLE 单条记录
 RBX2_HEADER_SIZE       = 136     // 转发帧头
 RBX2_RECORD_SIZE       = 80
 RBX2_MAX_BATCH_RECORDS = 120     // 单帧最多 120 条 ≈ 9.7KB
-HEADER_LEN             = 144     // Drag 会话头（96 + 12 × 目标点数，默认 4 个）
+HEADER_LEN             = 192     // Drag 会话头（96 + 12 × 目标点数，本实现 8 个）
                                  // Track 会话固定 316，我们不写
 KEY_RECORD_LEN         = 35      // 会话文件全量记录
 DELTA_RECORD_LEN       = 25      // 会话文件增量记录
@@ -150,23 +150,40 @@ for &byte in &buf[2..buf.len() - 2] {
 | `0x01` | RECORD_LIVE      | 设备→主机 | 80 字节记录        |
 | `0x26` | SESSION_BOUNDARY | 设备→主机 | 会话分界（见第 4 节）   |
 | `0x24` | ERASE_PROGRESS   | 设备→主机 | 擦除百分比          |
+| `0x25` | REC_CONFIG       | 双向      | 录制配置 / 开始-停止（12 字节） |
+| `0x26` | STATE_CHANGE     | 设备→主机 | 录制状态变化，下载流里当会话分界 |
+| `0x30` | MEM_UNLOCK       | 主机→设备 | 4 字节 UInt32 安全码  |
 | `0x02` | ACK              | 设备→主机 | `[0xFF, 命令ID]` |
-| `0x03` | NACK             | 设备→主机 | 拒绝原因           |
+| `0x03` | NACK             | 设备→主机 | 拒绝（payload 指回被拒命令） |
 
-### 2.4 命令（主机→设备，8 字节定长）
+### 2.4 命令
+
+前三条是**8 字节定长**（空 payload），后两条带 payload，长度字段与校验和照 2.2 节的 UBX 规则算。
 
 | 命令  | 字节                        | 说明                   |
 | --- | ------------------------- | -------------------- |
 | 查状态 | `B5 62 FF 22 00 00 21 62` | 回 `0x22`             |
 | 下载  | `B5 62 FF 23 00 00 22 65` | 回 `0x23` + 一串 `0x21` |
 | 擦除  | `B5 62 FF 24 00 00 23 68` | 回 `0x24` 进度          |
+| 停止录制 | `B5 62 FF 25 0C 00` + 12×`00` + `30 C3` | 回 `ACK [FF 25]` |
+| 解锁内存 | `B5 62 FF 30 04 00` + 4 字节安全码 + 校验 | 回 `ACK [FF 30]` |
+
+**停止录制**（官方协议 rev 8「Standalone Recording Configuration」）：`0x25` 的 12 字节
+payload 首字节 Enable=1 开始录制、=0 停止录制；置 0 时设备**忽略其余 11 字节**，
+所以直接发全 0 就行，不用先读当前配置。命令发出后设备是异步停的，ACK 只代表
+「命令收到」，必须再查 `0x22` 确认 `recording` 已变 0 才能下载。
+
+**解锁内存**：安全锁启用时，所有 standalone 相关命令（配置 / 下载 / 擦除）都会 NACK；
+锁状态**每次新连接都会复位**，所以每轮连接都要查状态 + 解锁一次。设备本来没锁或
+已解锁时，这条命令即使安全码不对也回 ACK。`protocol::build_command` 用来构造这类
+动态 payload 命令，单测里用官方示例包 `B5 62 FF 30 04 00 40 E2 01 00 56 08` 校验过。
 
 ### 2.5 状态包（`0x22`）解析
 
 ```
 0     1    是否正在录制（非 0 = 是）
 1     1    内存占用百分比 0-100
-2     1    bit0 = 是否启用安全锁
+2     1    bit0 = 启用安全锁；bit1 = 内存已解锁
 3     1    保留
 4..8  4    已存条数 u32
 8..12 4    最大可存条数 u32
@@ -174,7 +191,25 @@ for &byte in &buf[2..buf.len() - 2] {
 
 界面上显示成「N/M 条」，M 为 0 时表示设备没报这个数。
 
-### 2.6 分帧的两个坑
+### 2.6 下载被 NACK 的原因与同步前准备
+
+官方协议列了三条：设备不支持独立录制（Mini 非 S / Micro）、**内存当前被锁**、
+**另一个操作（下载 / 擦除）正在进行**。实测「正在录制」也会被固件当成忙而拒绝，
+桌面端表现就是一句含糊的「设备拒绝下载」。
+
+`worker.rs` 的 `prepare_download` 在完整同步连上设备后、发下载命令前插入一轮准备：
+
+1. `query_status` 读 `0x22`；不支持状态查询的老设备直接走原来的下载路径，不阻塞；
+2. `security_enabled && !security_unlocked` → 用设置里的安全码发 `0x30` 解锁并等 ACK，
+   没配安全码就给出明确提示，不再让用户猜；解锁后重读一次状态；
+3. `recording == true` 且设置允许 → `stop_and_confirm` 发 `0x25` 停止命令，
+   ACK 后每秒重查 `0x22` 直到 `recording=false`（最多 20 秒），再开始下载；
+4. 仍停不下来 → 明确报「设备仍在录制，无法下载」。
+
+「状态查询」模式不受影响，还是只查一次并显示结果。设置页「同步前自动停止设备录制」
+开关（`auto_stop_recording`，默认开）可以关掉自动停止，退回原来的报错行为。
+
+### 2.7 分帧的两个坑
 
 - **一个通知可能装半帧，也可能装多帧**：必须用 `FrameReader` 累积缓冲，  
   不要假设「一次通知 = 一个包」。
@@ -254,6 +289,8 @@ for &byte in &buf[2..buf.len() - 2] {
 ## 4. 会话边界与分段上传
 
 设备下载是「一大串记录流」，中间用 `0x26 SESSION_BOUNDARY` 切开会话。
+官方把 `0x26` 定义为 Standalone Recording State Change Message（录制开始 / 暂停 / 停止时
+往内存里写一条状态记录），下载流里正好拿它当会话分界。
 
 ```text
 DOWNLOAD_START(总条数)
@@ -325,7 +362,7 @@ payload 只算记录流，header 只算前 132 字节（不含自己）。
 头部长度**随会话类型变**，服务端就是按 `HeaderLength` 定位记录流的：
 
 ```
-Drag（我们用）  HeaderLength = 96 + 12N，默认 N=4 → 144
+Drag（我们用）  HeaderLength = 96 + 12N，本实现 N=8 → 192
 Track（不用）   HeaderLength = 316
 
 [0 .. header_len)             头部（自带 CRC32）
@@ -349,7 +386,7 @@ Track（不用）   HeaderLength = 316
 
 | 值 | 类型             | 云端行为                             |
 | - | -------------- | -------------------------------- |
-| 0 | **Drag（直线加速）** | 不要求赛道关联，直接算 0-100 / 0-200 / 分段加速 |
+| 0 | **Drag（直线加速）** | 不要求赛道关联，按目标点算 0-100 kph / 100 m 等成绩 |
 | 1 | Track（赛道）      | 拿会话里的赛道去匹配赛道库，匹配不上归进「未关联赛道」      |
 
 **本应用固定写 0（Drag）。** 之前写 1 的后果是：会话带了 `"No Track"`，  
@@ -365,9 +402,9 @@ Track（不用）   HeaderLength = 316
 
 | 偏移  | 长度 | 字段                | 我们填的值                                  |
 | --- | -- | ----------------- | -------------------------------------- |
-| 68  | 1  | SessionMode       | `1` = SpeedMetric（按速度区间算成绩）           |
+| 68  | 1  | SessionMode       | `0` = Custom（速度 + 距离混合目标点）；官方枚举 1=SpeedMetric 3=DistanceMetric 5=SpeedImperial 7=DistanceImperial |
 | 69  | 1  | FtRolloutEnabled  | `0`（不启用一英尺起步）                          |
-| 70  | 1  | SetpointCount     | `4`（目标点个数 N）                           |
+| 70  | 1  | SetpointCount     | `8`（目标点个数 N）                           |
 | 71  | 1  | ChristmasTree     | `0`（`倒计时 << 4 \| 模式`，不要起跑灯）           |
 | 72  | 4  | 首点纬度 i32 ×1e7     | 记录流第一个点                                |
 | 76  | 4  | 首点经度 i32 ×1e7     | 记录流第一个点                                |
@@ -378,18 +415,20 @@ Track（不用）   HeaderLength = 316
 每个目标点 12 字节 = 定义 6 字节 + 成绩 4 字节 + 跑次 2 字节：
 
 ```
-u16 StartSpeed        起始速度（km/h）
-u16 EndSpeed|Distance 目标速度（km/h）；距离模式下是距离（米）
+u16 StartSpeed        起始速度（km/h）；距离模式为 0
+u16 EndSpeed|Distance 速度模式：目标速度（km/h）；距离模式：距离（按单位）
 u8  flags             bit0=已配置 bit1=距离模式 bit2=起始速度用英里
-                      bit4-7=单位（15=km/h，14=mph）
+                      bit4-7=DeviceUnits（1=米 2=英尺 3=英里 4=1/x 英里
+                              14=mph 15=km/h）
 u8  保留              0
 i32 BestResults       最好成绩（毫秒）；0 = 还没成绩
 i16 BestResultsRuns   成绩所在跑次；-1 = 没有
 ```
 
-默认 4 个目标点 `0→60 / 0→100 / 0→150 / 0→200 km/h`，flags 全填 `0xF1`  
-（已配置 + km/h）。成绩填 `0` / `-1` 服务端也能接受（它从尾部重算），  
-但填上真实值才能对上——我们两边都填。
+本实现 8 个目标点：`0→30 / 0→60 / 0→100 / 0→150 kph`（flags `0xF1`）
++ `60 ft / 100 m / 200 m / 400 m`（flags `0x23 / 0x13 / 0x13 / 0x13`）。
+前四个与后四个就是官方 `UserDragSetpointsDatabaseService` 里「Custom 默认目标点」
+与真机 `DistanceMetric` 会话的距离档，混排由 `DragSessionMode.Custom` 支持。
 
 紧跟其后是传感器类型表和两个 CRC：
 
@@ -498,8 +537,13 @@ u32 Time                       成绩毫秒
 i16 Slope ×10                  坡度（百分比 ×10）
 u16 StartRecordIndexInRun      成绩区间起点，**相对本跑起点**
 u16 NumberOfRecords            区间记录条数
-u16 BrakingOrAccelerationDistance  加速距离（米）
+u16 BrakingOrAccelerationDistance  速度模式：加速距离（米）
+                                  距离模式：末速 km/h ×100
 ```
+
+最后一个 u16 是**二选一**的字段，由目标点的 `IsDistance` 位决定
+（`DragSessionRunSetpointResult.ToWriter(BinaryWriter, DragSessionSetpointBase)`）。
+距离模式写末速（例如 87.34 km/h → `0x221E`），不是距离；速度模式写加速距离。
 
 `StartRecordIndexInRun` 容易写错：它是**起点**，不是终点。  
 服务端 `IDragSession.GetRecordsRange` 直接这么用：
@@ -554,7 +598,7 @@ i16 Slope ×10             坡度（百分比 ×10）
 u16 StartRecordIndexInRun 区间起点，相对本跑起点
 u16 NumberOfRecords       区间记录条数
 u16 距离或末速              速度模式：加速距离（米）
-                          距离模式：末速 km/h ×100（i16）
+                          距离模式：末速 km/h ×100
 ```
 
 共 14 字节。**位置有讲究**：它必须写在第 `起点 + 条数 - 1` 条采样**之后**——
@@ -563,6 +607,12 @@ u16 距离或末速              速度模式：加速距离（米）
 成绩会挂到别的跑次上，或者干脆被丢掉。
 
 头部 `28` 的 `NumberOfEventRecords` 必须等于 242 记录条数。
+
+**距离目标的成绩怎么算**：与速度目标共用同一个起点（向上穿越起始速度，
+按速度线性插值补到亚采样精度），之后逐段累计 haversine 路程；跨过目标距离时
+在相邻两条采样之间按路程比例插值出命中时刻与末速，末速 ×100 写进尾值。
+官方对应 `DistanceSetpointTracker.CheckTracking`。60 ft 要先按
+`RealDistanceInMeters`（×0.3048）换算成 18.288 m 再判定。
 
 ### 6.8 系统记录（240）：GPS 精度和卫星数只能从这里带
 
@@ -782,6 +832,7 @@ cd app && cargo test
 | `header_is_consistent` | 会话头长度 / CRC / 类型表 |
 | `records_walk_to_the_end` | 记录流能被逐条走完，243/242/240 条数都等于头部声明 |
 | `detects_run_and_scores_setpoints` | 0-30/0-60/0-100 成绩、成绩区间落在跑内 |
+| `distance_setpoints_score_and_write_terminal_speed` | 8 个混合目标点、60 ft/100 m 距离成绩、242 与尾部的末速×100 |
 | `system_and_event_records_are_written` | 240 里的卫星数/精度、242 的目标点序号和成绩 |
 | `stationary_session_has_no_runs` | 全程静止时跑次 0、尾部 0 |
 | `long_gap_forces_key_record` | 间隔 2 秒必须重发键记录 |
@@ -842,11 +893,11 @@ print([(s['id'],s.get('runsCount'),s.get('bestResults')) for s in ss if s['sessi
 
 | 文件 | 职责 | 改这里之前看 |
 | --- | --- | --- |
-| `app/src/protocol.rs` | BLE 帧、80 字节记录、RBX2 帧 | 本文 2、3、5 节 |
+| `app/src/protocol.rs` | BLE 帧、命令构造、80 字节记录、RBX2 帧 | 本文 2、3、5 节 |
 | `app/src/ble.rs` | 蓝牙连接、订阅、写命令 | 2.1 |
-| `app/src/worker.rs` | 下载循环、会话切段、上传调度 | 4 |
+| `app/src/worker.rs` | 下载前状态准备（停录制 / 解锁）、下载循环、会话切段、上传调度 | 2.6、4 |
 | `app/src/racebox/mod.rs` | `Record` ↔ `TrackPoint` 换算 | 0.1 单位表 |
-| `app/src/racebox/session.rs` | RB V2 容器编码 + 分跑/成绩（`detect_runs` / `track_setpoint` / `encode_run_suffix`） | 6、7 |
+| `app/src/racebox/session.rs` | RB V2 容器编码 + 分跑/成绩（目标点 8 个、`detect_runs` / `track_setpoint` / `encode_run_suffix`） | 6、7 |
 | `app/src/racebox/import.rs` | GPX / FIT 解析 | 8、9 |
 | `app/src/racebox/api.rs` | 云接口、错误分类 | `racebox-cloud-api.md` |
 | `app/src/racebox/store.rs` | 云端账号凭据（单独文件，不进 config.json） | — |

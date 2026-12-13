@@ -136,7 +136,7 @@ Cookie: racebox-api-auth=<token>
 | 偏移 | 长度 | 字段 |
 | --- | --- | --- |
 | 0x00 | 4 | `"RB"` + FileVersionMajor(2) + FileVersionMinor(1) |
-| 0x04 | 2 | HeaderLength（**随类型变**：Drag = 96 + 12×目标点数，默认 144；Track 固定 316） |
+| 0x04 | 2 | HeaderLength（**随类型变**：Drag = 96 + 12×目标点数，本实现 8 个 = 192；Track 固定 316） |
 | 0x06 | 1 | RecorderVersionMajor（固件主版本，真实样本 1） |
 | 0x07 | 1 | RecorderVersionMinor（真实样本 11） |
 | 0x08 | 2 | OtherBytesLength（本实现 0） |
@@ -165,7 +165,9 @@ Cookie: racebox-api-auth=<token>
 **Drag 会话从 0x44 开始是另一套结构**，不是 Track 那三段：
 
 ```
-0x44 (68)  u8   SessionMode         1 = SpeedMetric
+0x44 (68)  u8   SessionMode         0=Custom 1=SpeedMetric 3=DistanceMetric
+                                    5=SpeedImperial 7=DistanceImperial
+                                    （本实现写 Custom，见 §9）
 0x45 (69)  u8   FtRolloutEnabled    0
 0x46 (70)  u8   SetpointCount       N
 0x47 (71)  u8   ChristmasTree       (倒计时 << 4) | 模式
@@ -176,20 +178,26 @@ Cookie: racebox-api-auth=<token>
 0x54 (84)  N × 12 字节：目标点
 ```
 
-每个目标点 12 字节：
+每个目标点 12 字节（定义 6 字节 + 成绩 4 字节 + 跑次 2 字节；定义 6 字节
+连续排完 N 个，再排 N 个 BestResults，最后排 N 个 BestResultsRuns）：
 
 ```
-u16 StartSpeed        起始速度（km/h）
-u16 EndSpeed|Distance 目标速度（km/h）；距离模式下是距离（米）
+u16 StartSpeed        起始速度（km/h）；距离模式一般为 0
+u16 EndSpeed|Distance 速度模式：目标速度（km/h）
+                      距离模式：目标距离（按 units 解释：米 / 英尺 / 英里）
 u8  flags             bit0=已配置 bit1=距离模式 bit2=起始速度用英里
-                      bit4-7=单位（15=km/h，14=mph）
+                      bit4-7=DeviceUnits（1=米 2=英尺 3=英里 4=1/x 英里
+                              14=mph 15=km/h）
 u8  保留
 i32 BestResults       最好成绩（毫秒）；0 = 还没成绩，交给服务端算
 i16 BestResultsRuns   成绩所在跑次；-1 = 没有
 ```
 
+flags 举例：`0xF1` = 0-100 kph，`0x13` = 100 m，`0x23` = 60 ft。
+`DeviceUnits` / `DragSessionMode` 由 `RaceBox.Core.dll` 反射确认（见 §9）。
+
 `HeaderLengthCompute = 68 + 会话专属段 + OtherBytesLength + 1 + SensorTypes.Count + 8`，  
-默认 4 个目标点就是 `68 + 64 + 0 + 1 + 3 + 8 = 144`。
+4 个目标点是 `68 + 64 + 0 + 1 + 3 + 8 = 144`，本实现 8 个目标点 = **192**。
 
 **只改 0x10 的类型字节、头部还按 Track 排，服务端会回 `Failed to parse session`。**
 
@@ -277,7 +285,7 @@ GPS 时比 UTC 快 18 秒（2017 年起的闰跳）。实测样本与该公式�
 - 我们传的是摩托车 / 汽车的加速数据，本来就没有起终点线，圈速无从谈起；
 - 写成 Track 时云端会拿 `"No Track"` 去匹配赛道，匹配不上就归进「未关联赛道」，
   webapp 的 `sessions?type=track` 列表里看不到，等于白传；
-- Drag 不要求赛道，服务端直接从速度 / G 力算 0-100、0-200、分段加速，
+- Drag 不要求赛道，服务端按头部目标点出 0-100 kph / 100 m 等成绩，
   正是需要的分析，且 `sessions?type=drag` 能正常列出。
 
 要改成赛道会话（带圈速）得用官方赛道库的起终点线做判圈，把结果按 8 字节事件
@@ -413,9 +421,8 @@ Console / Network。
 都有 242 事件，下拉里不再有灰项。碎片跑的数据仍完整上传，只是不作为
 独立跑次展示。
 
-> 暂未改目标点定义（仍是 0-30/0-60/0-100/0-150）。改成真机那套
-> 0-30/0-50/0-80/100m 能让低速跑也有成绩，但要动距离模式和头部 flags，
-> 是另一处风险，等这版验证通过再说。
+> 当时暂未改目标点定义（仍是 0-30/0-60/0-100/0-150）。2026-12-14 已补齐
+> 距离目标点，见 §9。
 
 ### 设备序列号兜底
 
@@ -429,3 +436,77 @@ Console / Network。
 `RaceBox Mini S 2254300997 (E8:D9:EE:6D:DC:57)` 里截 10 位数字；只认
 带 `RaceBox` 字样且数字 ≥8 位，避免把本地导入文件名里的 `20261106`
 误当序列号。上传日志会打印「设备序列号 xxx（来源）」，便于一眼确认。
+
+---
+
+## 9. 距离类成绩（0-100 m / 60 ft）：为什么手机有、桌面没有（2026-12-14）
+
+**现象**：手机 App 上传的会话详情页有「100 m 15.59」这类距离成绩行，
+桌面应用上传的只有「0-30 / 0-60 / 0-100 kph」这种「到多大速度」的成绩。
+
+**根因**：成绩行完全由会话头部的目标点数组决定，服务端不会自己补目标点。
+我们只写了 4 个纯速度目标（`DragSessionMode::SpeedMetric=1`），
+真机写的是距离目标。离线解析本地真机样本
+`sess-674149f1e46a596f473e9d20.bin`：
+
+```
+dragMode 3 (DistanceMetric)  目标点 4
+  0 -> 60  ft    flags 0x23
+  0 -> 100 m     flags 0x13
+  0 -> 200 m     flags 0x13
+  0 -> 400 m     flags 0x13
+```
+
+官方枚举（用 `RaceBox.Core.dll` 反射，不是猜的）：
+
+| 枚举 | 值 |
+| --- | --- |
+| `DragSessionMode` | Custom=0, SpeedMetric=1, DistanceMetric=3, SpeedImperial=5, DistanceImperial=7 |
+| `DeviceUnits` | Meters=1, Feet=2, Miles=3, MilesFactor=4, MilesPerHour=14, KillometersPerHour=15 |
+| `DragSessionSetpoint` flags | `FLAG_IsConfigured=1`, `FLAG_IsDistance=2`, `FLAG_UnitsMask=15`, `FLAG_UnitsOffset=4` |
+
+`UserDragSetpointsDatabaseService.GetDefaultDragSetpoints()` 的默认自定义目标是
+「60 ft / ¼ mile / 0-100 kph / 100-200 kph」——**Custom 模式原生支持速度与距离混排**，
+服务端按每个目标点的 `IsDistance` 位分别读成绩。
+
+### 本实现的方案
+
+`session.rs::SETPOINTS` 扩成 8 个混合目标点，`SessionMode=Custom=0`：
+
+```
+0-30 / 0-60 / 0-100 / 0-150 kph   flags 0xF1
+60 ft / 100 m / 200 m / 400 m     flags 0x23 / 0x13 / 0x13 / 0x13
+```
+
+- 头长 `96 + 12×8 = 192`；尾部每跑 `20 + 12×8 = 116` 字节；`SetpointCount=8`。
+- `track_setpoint()` 两类共用一个起点（向上穿越起始速度 + 亚采样插值）：
+  - 速度型：
+
+终点是速度穿越点，尾值写**加速距离（米）**；
+  - 距离型：从插值起点逐段累计 haversine 路程，跑满目标距离时按路程比例
+    插值出命中时刻与末速，尾值写**末速 km/h ×100**。
+- 242 事件与尾部 `DragSessionRunSetpointResult` 的最后一个 u16 语义相同，
+  按目标点类型切换（官方 `DragEventRecord.ToWriter` / `FromReader` 反射验证：
+  `TerminalSpeed=87.34` → `0x221E`，`BrakingOrAccelerationDistance=100` → `0x0064`）。
+- 命中几个目标点就写几条 242；头部 `NumberOfEventRecords` 同步。
+
+### 验证（全程离线，没有请求网页）
+
+用 `#[ignore]` 单测导出一份新编码会话，再交给 `racebox-re/probe` 里
+官方 `DragSession.Load` 解析：
+
+```
+headerLen=192 suffixLen=116 sensor=250 ev=5 runs=1 mode=Custom setpoints=8
+best=[1.2, 2.399, 3.999, 0, 2.316, 5.624, 0, 0]
+ 0-30 kph | 0-60 kph | 0-100 kph | 0-150 kph
+ 60 ft (RealM=18.288) | 100 m | 200 m | 400 m
+事件: sp=4 isDist=True term=57.91 kph / sp=5 isDist=True term=100.00 kph
+      sp=0/1/2 isDist=False dist=5/20/55 m
+```
+
+`cargo test --bin racewong-app` **61 passed**；`script/reencode.py` 与
+`script/inspect_session.py` 同步了 8 目标点、距离单位与末速字段的显示。
+
+**预期效果**：新上传的会话每个跑次会多出 60 ft / 100 m / 200 m / 400 m 成绩行；
+距离目标在低速市区骑行也容易命中，配合 §8 的「只保留有成绩的跑次」，
+灰色不可点的概率进一步下降。尚未发版、未上传真实会话验证网页展示。
