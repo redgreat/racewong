@@ -133,6 +133,9 @@ pub struct CloudSessionIndex {
     pub started: Option<serde_json::Value>,
     #[serde(rename = "timeZoneOffset", alias = "timezoneOffset")]
     pub tz_offset_minutes: Option<i16>,
+    /// 用户在官网删掉的会话仍会留在 syncmeta 列表里，去重和编号都要排除它。
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 impl CloudSessionIndex {
