@@ -25,6 +25,9 @@ struct SessionStamp {
     started_ms: i64,
     day: NaiveDate,
     index: u8,
+    /// 0 跑的碎片空段云端照样存、照样占号，但网页列表不展示：
+    /// 判断「下一号」时不能把它们算进去。
+    runs: u32,
 }
 
 fn to_stamp(item: &CloudSessionIndex, default_offset: i16) -> Option<SessionStamp> {
@@ -39,6 +42,7 @@ fn to_stamp(item: &CloudSessionIndex, default_offset: i16) -> Option<SessionStam
         started_ms,
         day: recording_day(utc, offset)?,
         index: item.index_in_the_day?,
+        runs: item.runs_count.unwrap_or(1),
     })
 }
 
@@ -49,10 +53,14 @@ fn to_stamp(item: &CloudSessionIndex, default_offset: i16) -> Option<SessionStam
 /// 的旧记录会拿到 #29，网页按录制时间排序时它排在 19:28 的 #21 之后，看起来
 /// 编号乱跳。只看更早的会话，编号在时间序上就不会倒挂（允许与紧邻会话重号，
 /// 服务端按会话 id 存储，indexInTheDay 只是展示用的当天序号）。
+///
+/// 另外要排除 `runs == 0` 的碎片空段：它们传上去后网页列表根本不显示，
+/// 却会占掉 #1..#12 这类号，用户看到的第一条就变成 #13，像是编号错了。
 fn index_before(stamps: &[SessionStamp], serial: u64, day: NaiveDate, started_ms: i64) -> u8 {
     stamps.iter()
         .filter(|s| s.day == day && (serial == 0 || s.serial == serial))
         .filter(|s| s.started_ms < started_ms)
+        .filter(|s| s.runs > 0)
         .map(|s| s.index)
         .max()
         .unwrap_or(0)
@@ -127,6 +135,29 @@ mod tests {
             let ms = chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis();
             assert!(already_uploaded(&s, 2254300997, ms), "{text} 应命中判重");
         }
+    }
+
+    #[test]
+    fn runless_cloud_sessions_do_not_consume_sequence_numbers() {
+        // 12-15 白天传的 12 个碎片空段（8 目标点、runsCount=0）占了 #1..#12，
+        // 但网页 Drag 列表只展示有跑次的会话，用户看到的第一条就变成 #13。
+        // 这类空段仍要参与判重，只是不能参与编号。
+        let s = stamps(serde_json::json!([
+            {"deviceSerialNumber": 2254300997u64, "indexInTheDay": 1, "runsCount": 0, "dateTimeStartedUTC": "2026-12-14T23:15:52Z"},
+            {"deviceSerialNumber": 2254300997u64, "indexInTheDay": 5, "runsCount": 0, "dateTimeStartedUTC": "2026-12-14T23:17:20Z"},
+            {"deviceSerialNumber": 2254300997u64, "indexInTheDay": 10, "runsCount": 0, "dateTimeStartedUTC": "2026-12-14T23:54:47Z"},
+            {"deviceSerialNumber": 2254300997u64, "indexInTheDay": 12, "runsCount": 0, "dateTimeStartedUTC": "2026-12-15T00:11:02Z"},
+            {"deviceSerialNumber": 2254300997u64, "indexInTheDay": 13, "runsCount": 4, "dateTimeStartedUTC": "2026-12-15T11:31:27Z"}
+        ]));
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let ms = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis();
+        // 早于第一条真实会话：不会被 12 个空段推到 #13，从 #1 开始。
+        assert_eq!(index_before(&s, 2254300997, day, ms("2026-12-15T11:00:00Z")) + 1, 1);
+        // 晚于 #13：真实会话照常参与编号。
+        assert_eq!(index_before(&s, 2254300997, day, ms("2026-12-15T12:00:00Z")) + 1, 14);
+        // 空段本身仍要能判重，否则补传缓存时会再传一遍。
+        assert!(already_uploaded(&s, 2254300997, ms("2026-12-14T23:15:52Z")));
+        assert_eq!(s.len(), 5);
     }
 
     #[test]
@@ -257,6 +288,7 @@ impl DataSink for RaceBoxSink {
             started_ms,
             day,
             index: next_index,
+            runs: runs as u32,
         });
 
         progress(session.records.len());

@@ -136,6 +136,10 @@ pub struct CloudSessionIndex {
     /// 用户在官网删掉的会话仍会留在 syncmeta 列表里，去重和编号都要排除它。
     #[serde(default)]
     pub deleted: bool,
+    /// 跑次数。网页 Drag 列表只展示 >0 的会话，0 跑的碎片空段仍占着
+    /// indexInTheDay，编号分配必须忽略它们（缺字段的旧响应按有跑次处理）。
+    #[serde(default)]
+    pub runs_count: Option<u32>,
 }
 
 impl CloudSessionIndex {
