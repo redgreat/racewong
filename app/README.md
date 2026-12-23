@@ -483,6 +483,12 @@ cargo build --release
 `~/Library/LaunchAgents/cn.wongcw.racewong.plist`，均不需要管理员权限。Linux 因当前
 没有托盘后端，设置页会禁用这个开关。
 
+Windows 上那条 Run 项的值名是 `RaceBoxSync`，任务是
+`"...\racewong-app.exe" --background --startup-delay=<秒>`。它在任务管理器的
+「启动应用」里显示为 `RaceBoxSync`。设置页改开关时会立刻写注册表；此外**每次启动**
+都会按配置里的 `auto_start` 对齐一次，所以那条项被杀毒/优化工具清掉之后，下次打开
+程序就会自己补回来，不会出现「配置里开着、任务管理器里却没有」的情况。
+
 | | Windows | macOS |
 | --- | --- | --- |
 | 位置 | 通知区域（右下角，可能在 `^` 折叠区） | 菜单栏右上角 |

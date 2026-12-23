@@ -178,6 +178,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let cfg = config::load();
+    // 开机启动项以配置为准，每次启动都对齐一次。
+    //
+    // 以前只在设置页里「改了开关」才写注册表。配置里的 `auto_start` 是 true、
+    // 注册表里那条 Run 项却不见了的场合（被杀毒/优化工具清掉，或者配置是被别的
+    // 路径写回来的），任务管理器里看不到、开机也不自启，而且永远不会自愈。
+    if cfg.auto_start {
+        if let Err(e) = startup::set_enabled(true, cfg.startup_delay_secs) {
+            log::warn!("对齐开机启动项失败: {e}");
+        }
+    }
     let start_hidden = startup::requested_by_args() && cfg.auto_start;
     if start_hidden {
         let delay = startup::delay_from_args()
