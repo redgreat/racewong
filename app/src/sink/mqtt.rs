@@ -201,49 +201,54 @@ impl DataSink for MqttSink {
         let batch_count = total_records.div_ceil(RBX2_MAX_BATCH_RECORDS);
         let sync_total = session.sync_total() as u32;
 
-        // 先构建所有帧（每帧 ~9.7KB，一个 20 万条的段约 1600 帧 / 16MB，
-        // 相比 records 本身占用可接受；真正限制来自 request channel 的背压）
-        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(batch_count);
-        for batch_index in 0..batch_count {
-            let start = batch_index * RBX2_MAX_BATCH_RECORDS;
-            let end = (start + RBX2_MAX_BATCH_RECORDS).min(total_records);
-            let records = &session.records[start..end];
-            let mut records_flat = Vec::with_capacity(records.len() * 80);
-            for r in records {
-                records_flat.extend_from_slice(&r.raw);
-            }
-            let first = &records[0];
-            let last = &records[records.len() - 1];
-            let session_offset = start;
-            let session_final = session_offset + records.len() == total_records;
-            let batch = Rbx2Batch {
-                records_flat,
-                count: records.len(),
-                sync_offset: session.sync_offset + start,
-                sync_total,
-                sync_final: session.sync_final && session_final,
-                session_index: session.session_index,
-                session_offset,
-                session_total: total_records,
-                session_start_utc: first.utc_numeric(),
-                session_end_utc: if session_final { last.utc_numeric() } else { 0 },
-                session_start_itow: first.itow,
-                session_start_nano: first.nanoseconds,
-                sync_id: session.sync_id,
-                device: session.device.clone(),
-                sync_date: first.local_date_numeric(),
-            };
-            frames.push(build_rbx2_frame(&batch));
-        }
-
-        // 流水线发布：连续发一批（CHUNK 个）再统一等 ACK，避免逐包往返
+        // 流水线发布：攒够 CHUNK 帧就发出去，等这一批的 PUBACK 再攒下一批。
+        //
+        // 以前是先把整段的帧全建好（每帧 ~9.7KB，20 万条的段就是 1600 帧 / 16MB）
+        // 再发。帧内容和 records 是一一对应的冗余副本，没必要整段同时驻留：
+        // 攒一批发一批，峰值从「整段」降到「一批」。
         const CHUNK: usize = 64;
-        let mut sent = 0usize;
-        while sent < batch_count {
-            let end = (sent + CHUNK).min(batch_count);
-            for frame in &frames[sent..end] {
+        for chunk_start in (0..batch_count).step_by(CHUNK) {
+            let chunk_end = (chunk_start + CHUNK).min(batch_count);
+            let mut frames: Vec<Vec<u8>> = Vec::with_capacity(chunk_end - chunk_start);
+            for batch_index in chunk_start..chunk_end {
+                let start = batch_index * RBX2_MAX_BATCH_RECORDS;
+                let end = (start + RBX2_MAX_BATCH_RECORDS).min(total_records);
+                let records = &session.records[start..end];
+                let mut records_flat = Vec::with_capacity(records.len() * 80);
+                for r in records {
+                    records_flat.extend_from_slice(&r.raw);
+                }
+                let first = &records[0];
+                let last = &records[records.len() - 1];
+                let session_offset = start;
+                let session_final = session_offset + records.len() == total_records;
+                frames.push(build_rbx2_frame(&Rbx2Batch {
+                    records_flat,
+                    count: records.len(),
+                    sync_offset: session.sync_offset + start,
+                    sync_total,
+                    sync_final: session.sync_final && session_final,
+                    session_index: session.session_index,
+                    session_offset,
+                    session_total: total_records,
+                    session_start_utc: first.utc_numeric(),
+                    session_end_utc: if session_final { last.utc_numeric() } else { 0 },
+                    session_start_itow: first.itow,
+                    session_start_nano: first.nanoseconds,
+                    sync_id: session.sync_id,
+                    device: session.device.clone(),
+                    sync_date: first.local_date_numeric(),
+                }));
+            }
+            // 帧直接移进请求通道，不再 clone 一份
+            for frame in frames {
                 self.client
-                    .publish(self.cfg.topic_or_default().to_string(), QoS::AtLeastOnce, false, frame.clone())
+                    .publish(
+                        self.cfg.topic_or_default().to_string(),
+                        QoS::AtLeastOnce,
+                        false,
+                        frame,
+                    )
                     .await
                     .map_err(|e| {
                         if self.is_connected() {
@@ -259,18 +264,17 @@ impl DataSink for MqttSink {
                         }
                     })?;
             }
-            self.wait_acks(end - sent).await?;
+            self.wait_acks(chunk_end - chunk_start).await?;
             log::info!(
                 "MQTT 已确认批次: 主题={}, 批次 {}-{}/{}, 记录={}",
                 self.cfg.topic_or_default(),
-                sent + 1,
-                end,
+                chunk_start + 1,
+                chunk_end,
                 batch_count,
                 total_records
             );
-            sent = end;
             // 已经确认的批次换算成记录数（最后一帧可能不满一批，用 min 收口）
-            progress((sent * RBX2_MAX_BATCH_RECORDS).min(total_records));
+            progress((chunk_end * RBX2_MAX_BATCH_RECORDS).min(total_records));
         }
         Ok(())
     }

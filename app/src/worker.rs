@@ -23,6 +23,21 @@ const ERASE_TIMEOUT: Duration = Duration::from_secs(180);
 /// 同步开始前检测上传通道的超时：主机不可达时 TCP 可能挂很久，不能无限等。
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// 同时在途的上传段数上限。
+///
+/// 下载和上传是并行的：以前每到一个会话边界就无脑 spawn 一路上传，下载比上传快时
+/// 所有段的记录会同时住在内存里（一段几万条，二十来段就是上百 MB）。而上传通道
+/// 内部本来就是串行的（MQTT 的 ack 计数、PG 的单连接、云端的序号锁），多开并不能
+/// 提速，只会让内存随下载量线性上涨。这里限住在途段数，超了就在下载循环里等。
+const MAX_IN_FLIGHT_UPLOADS: usize = 3;
+/// 等名额时手头这一段的上限：超过它就不再等，宁可多开一路。
+///
+/// 上传真的比下载慢很多时（网络很差），干等会让当前段一直涨。有了这个上限，
+/// 内存最多是「在途段 + 这一段」，不会无界。
+const MAX_BUFFERED_RECORDS: usize = 100_000;
+/// 等名额时的唤醒间隔：设备没数据可收时靠它定期回去收一次已完成的上传任务。
+const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// 用户取消任务时内部使用的错误标记。
 ///
 /// 它只在本模块内部用来区分“取消”和“出错”，绝不会直接显示给用户
@@ -217,7 +232,11 @@ struct SessionFlush {
 }
 
 impl SessionFlush {
-    fn into_session(self) -> Session {
+    fn into_session(mut self) -> Session {
+        // `current` 是 push 出来的，容量按 2 的幂翻倍，一段 4 万条会占 65536 个槽位
+        // （约 15 MB，实际数据只有 9 MB）。段要交给后台任务持有整个上传过程，
+        // 这里收一下，省下的就是每一段 1/3 的常驻内存。
+        self.records.shrink_to_fit();
         Session {
             device: self.device,
             session_index: self.session_index,
@@ -456,6 +475,37 @@ fn spawn_flush(
         }
         ok
     }))
+}
+
+/// 收掉已经跑完的上传任务，腾出在途名额。
+///
+/// 用 `is_finished()` 而不是直接 `await`：下载循环不能为了等上传把设备的通知
+/// 晾在一边（btleplug 在 Windows 上只缓冲 16 条通知，晾久了就丢数据）。
+/// 已经完成的句柄顺手 await 掉，结果照样统计，不会漏掉失败。
+async fn reap_finished(
+    handles: &mut Vec<tokio::task::JoinHandle<bool>>,
+    failures: &mut usize,
+    tx: &UnboundedSender<UiEvent>,
+) {
+    let mut i = 0;
+    while i < handles.len() {
+        if !handles[i].is_finished() {
+            i += 1;
+            continue;
+        }
+        let handle = handles.swap_remove(i);
+        match handle.await {
+            Ok(true) => {}
+            Ok(false) => *failures += 1,
+            Err(e) => {
+                *failures += 1;
+                let _ = tx.send(UiEvent::log(
+                    LogLevel::Error,
+                    tr!("上传任务执行失败: {e}", "upload task failed: {e}"),
+                ));
+            }
+        }
+    }
 }
 
 /// 同步前检测上传通道。不通就直接返回错误，让任务在“还没下载任何数据”时停下。
@@ -1016,15 +1066,30 @@ async fn download_and_upload(
             )
             .to_string());
         }
-        let data = ble::next_notification(&mut stream, DOWNLOAD_IDLE_TIMEOUT)
-            .await
-            .ok_or_else(|| {
-                t!(
-                    "下载过程中设备无响应",
-                    "device stopped responding during download"
-                )
-                .to_string()
-            })?;
+        // 每轮先收一次已完成的上传任务：几乎无开销，但名额才能及时腾出来。
+        reap_finished(&mut upload_handles, &mut failures, tx).await;
+        // 在途段数满了就等一个名额。等待期间照常收通知——设备不会为我们停，
+        // 这里一停，btleplug 的广播缓冲（只有 16 条）就会把后面的通知丢掉。
+        // 手头这段已经超过上限时不再等，宁可多开一路，也不能让内存无界增长。
+        let data = if upload_handles.len() >= MAX_IN_FLIGHT_UPLOADS
+            && current.len() < MAX_BUFFERED_RECORDS
+        {
+            tokio::select! {
+                // 通知优先：宁可多开一路上传，也不能丢设备的数据
+                biased;
+                data = ble::next_notification(&mut stream, DOWNLOAD_IDLE_TIMEOUT) => data,
+                _ = tokio::time::sleep(SLOT_POLL_INTERVAL) => continue,
+            }
+        } else {
+            ble::next_notification(&mut stream, DOWNLOAD_IDLE_TIMEOUT).await
+        }
+        .ok_or_else(|| {
+            t!(
+                "下载过程中设备无响应",
+                "device stopped responding during download"
+            )
+            .to_string()
+        })?;
         reader.push(&data);
         while let Some(packet) = reader.next_packet() {
             match packet.id {
@@ -1623,5 +1688,39 @@ pub async fn run_sync(
                 cancelled: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 名额是靠「收掉已完成的上传任务」腾出来的，这里锁住两件事：
+    /// 失败的那一路要计入 `failures`，还没跑完的那一路必须留在手里。
+    #[tokio::test]
+    async fn reap_finished_only_collects_completed_uploads() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut handles = vec![
+            tokio::spawn(async { true }),
+            tokio::spawn(async { false }),
+            tokio::spawn(async move {
+                let _ = gate_rx.await;
+                true
+            }),
+        ];
+        // 让前两个真的跑完，第三个还卡在 gate 上
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut failures = 0usize;
+        reap_finished(&mut handles, &mut failures, &tx).await;
+        assert_eq!(failures, 1, "失败的那一路要计入 failures");
+        assert_eq!(handles.len(), 1, "还没跑完的那一路要留在手里");
+
+        drop(gate_tx);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reap_finished(&mut handles, &mut failures, &tx).await;
+        assert_eq!(failures, 1, "成功的那一路不该算失败");
+        assert!(handles.is_empty(), "跑完的句柄要全部收走");
     }
 }
