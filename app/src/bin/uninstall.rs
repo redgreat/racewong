@@ -22,18 +22,28 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
 const APP_DIR_NAME: &str = "RaceBox Sync";
+#[cfg(windows)]
 const APP_EXE: &str = "racewong-app.exe";
+#[cfg(windows)]
 const UNINSTALL_EXE: &str = "uninstall.exe";
 /// 注册表路径，相对 HKEY_CURRENT_USER。安装时 MSI 把 ProductCode 写在这里。
+#[cfg(windows)]
 const REG_APP_KEY: &str = r"Software\racewong\RaceBoxSync";
+#[cfg(windows)]
 const REG_VENDOR_KEY: &str = r"Software\racewong";
+#[cfg(windows)]
 const REG_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const REG_RUN_VALUE: &str = "RaceBoxSync";
+#[cfg(windows)]
 const TITLE: &str = "RaceBox同步 卸载程序";
 /// 标记"我是被复制到临时目录的那一份"，防止无限自我复制。
+#[cfg(windows)]
 const RELOCATED_ENV: &str = "RACEWONG_UNINSTALL_RELOCATED";
 /// 安装目录由第一份进程通过环境变量传下来（命令行参数留给用户开关）。
+#[cfg(windows)]
 const INSTALL_DIR_ENV: &str = "RACEWONG_UNINSTALL_DIR";
 
 fn main() {

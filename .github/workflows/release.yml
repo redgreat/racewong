@@ -81,7 +81,7 @@ jobs:
         with:
           workspaces: app
 
-      # macOS 生成 ad-hoc 签名的 DMG；没有 Developer ID，因此用户首次运行仍需手动放行。
+      # macOS 的 PKG 和 DMG 包含同一个 ad-hoc 签名的应用，均未公证。
       - name: Build and package
         shell: bash
         run: ${{ matrix.cmd }}
@@ -109,6 +109,7 @@ jobs:
           # 若用 dist/* 会让 artifact 上传器遍历链接目标并长时间卡住。
           path: |
             dist/*.msi
+            dist/*.pkg
             dist/*.dmg
             dist/*.deb
           if-no-files-found: error
@@ -138,7 +139,7 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           shopt -s nullglob
-          files=(dist/*.msi dist/*.dmg dist/*.deb)
+          files=(dist/*.msi dist/*.pkg dist/*.dmg dist/*.deb)
           if [ ${#files[@]} -eq 0 ]; then echo "没有可上传的安装包"; exit 1; fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber

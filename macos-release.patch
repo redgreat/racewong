@@ -1,0 +1,102 @@
+diff --git a/script/release.sh b/script/release.sh
+index 49459d5..bfc23e9 100755
+--- a/script/release.sh
++++ b/script/release.sh
+@@ -176,6 +176,14 @@ release_notes() { # release_notes <from> <to>
+ build_app() { # build_app <target>
+   local target="$1"
+   step "构建 $target"
++  # 非交互式终端可能没有加载 rustup 的 PATH。
++  if ! have cargo && [ "$(host_os)" = macos ]; then
++    local tools="${CARGO_HOME:-$HOME/.cargo}/bin"
++    if [ ! -x "$tools/cargo" ]; then
++      tools="${RUSTUP_HOME:-$HOME/.rustup}/toolchains/stable-$target/bin"
++    fi
++    if [ -x "$tools/cargo" ]; then export PATH="$tools:$PATH"; fi
++  fi
+   have cargo || die '找不到 cargo，请先安装 Rust 工具链；或者加 --no-build 让 GitHub Actions 构建（推荐）'
+   ( cd "$APP_DIR"
+     if [ "$SKIP_TESTS" = "0" ]; then run cargo test --bins --release || exit 1; fi
+@@ -219,9 +227,25 @@ make_app_bundle() { # make_app_bundle <stage> <bin> <ver>
+ PLIST
+   # Apple Silicon 要求代码对象具有签名；没有 Developer ID 时使用 ad-hoc 签名。
+   # 这只能保证包结构可运行，不能通过 Gatekeeper 信任校验。
++  plutil -lint "$contents/Info.plist" >&2 || die "Info.plist 校验失败"
+   codesign --force --deep --sign - "$stage/RaceBox 同步.app" || die 'macOS ad-hoc 签名失败'
++  codesign --verify --deep --strict "$stage/RaceBox 同步.app" || die 'macOS 签名校验失败'
+ }
+ 
++make_dmg() (
++  local stage="$1" volume="$2" out="$3" tmp
++  tmp="$(mktemp -d "$OUT_DIR/.dmg.XXXXXX")" || exit 1
++  trap 'rm -rf "$tmp"' EXIT
++  if ! hdiutil create -volname "$volume" -srcfolder "$stage" -format UDZO "$tmp/app.dmg" >/dev/null; then
++    # 部分构建环境无法挂载临时磁盘，先离线生成 HFS+ 镜像再压缩。
++    warn '直接创建 DMG 失败，改用离线镜像转换' >&2
++    hdiutil makehybrid -hfs -hfs-volume-name "$volume" -o "$tmp/raw.dmg" "$stage" >/dev/null || exit 1
++    hdiutil convert "$tmp/raw.dmg" -format UDZO -ov -o "$tmp/app.dmg" >/dev/null || exit 1
++  fi
++  hdiutil verify "$tmp/app.dmg" >/dev/null || exit 1
++  mv -f "$tmp/app.dmg" "$out"
++)
++
+ make_deb() { # make_deb <stage> <bin> <ver> <out.deb>
+   local stage="$1" bin="$2" ver="$3" out="$4"
+   local root="${stage}-deb"
+@@ -291,32 +315,30 @@ make_package() { # make_package <target> <ver>  —— 输出产出的文件（
+     local zip="$OUT_DIR/$name.zip"
+     rm -f "$zip"
+     make_zip "$stage" "$zip" || die '打包 zip 失败'
+-    ok "产出 $name.zip"
++    ok "产出 $name.zip" >&2
+     echo "$zip"
+   elif [ "$os" = "macos" ]; then
+     have hdiutil || die '生成 DMG 需要 macOS hdiutil'
+     ln -s /Applications "$stage/Applications"
+     local dmg="$OUT_DIR/$name.dmg"
+-    rm -f "$dmg"
+-    hdiutil create -volname "RaceBox 同步 $ver" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null \
+-      || die '生成 DMG 失败'
+-    ok "产出 $name.dmg（未公证）"
++    make_dmg "$stage" "RaceBox 同步 $ver" "$dmg" || die '生成或校验 DMG 失败'
++    ok "产出 $name.dmg（未公证）" >&2
+     echo "$dmg"
+   else
+     local tgz="$OUT_DIR/$name.tar.gz"
+     rm -f "$tgz"
+     tar -czf "$tgz" -C "$OUT_DIR" "$name" || die '打包 tar.gz 失败'
+-    ok "产出 $name.tar.gz"
++    ok "产出 $name.tar.gz" >&2
+     echo "$tgz"
+ 
+     if [ "$os" = "linux" ] && have dpkg-deb; then
+       local deb="$OUT_DIR/$name.deb"
+       rm -f "$deb"
+       if make_deb "$stage" "$bin" "$ver" "$deb"; then
+-        ok "产出 $name.deb"
++        ok "产出 $name.deb" >&2
+         echo "$deb"
+       else
+-        warn '生成 deb 失败，仅保留 tar.gz'
++        warn '生成 deb 失败，仅保留 tar.gz' >&2
+       fi
+     fi
+   fi
+@@ -411,7 +433,6 @@ if [ "$BUILD_ONLY" = "1" ]; then
+   ver="$(cargo_version)"
+   target="$(host_target)"
+   build_app "$target"
+-  step '完成'
+   make_package "$target" "$ver" | while read -r f; do [ -n "$f" ] && echo "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"; done
+   exit 0
+ fi
+@@ -514,7 +535,8 @@ elif [ "$FORCE_BUILD" = "0" ] && ! can_publish; then
+ else
+   target="$(host_target)"
+   build_app "$target"
+-  while read -r f; do [ -n "$f" ] && assets+=("$f"); done < <(make_package "$target" "$ver")
++  packages="$(make_package "$target" "$ver")"
++  while IFS= read -r f; do [ -n "$f" ] && assets+=("$f"); done <<< "$packages"
+ fi
+ 
+ if [ ${#assets[@]} -gt 0 ]; then

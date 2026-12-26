@@ -174,3 +174,4 @@ target/
 *.pdb
 .workbuddy-ai/
 .workbuddy/
+.DS_Store

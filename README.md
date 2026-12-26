@@ -30,10 +30,17 @@
 | 平台 | 文件 |
 | --- | --- |
 | Windows 10+ x86_64 | `racewong-<版本>-windows-x86_64.msi`（按用户安装，无需管理员，覆盖升级） |
-| macOS Apple Silicon | `racewong-<版本>-macos-aarch64.dmg`（ad-hoc 签名，首次运行需在系统设置中放行） |
+| macOS Apple Silicon | `racewong-<版本>-macos-aarch64.pkg`（安装向导）或同名 `.dmg`（拖拽安装） |
 | Linux x86_64 | `racewong-<版本>-linux-x86_64.deb` |
 
-安装后在设置页填写 PostgreSQL 或 MQTT 连接信息即可使用。应用内「检查并更新」会自动下载并安装新版本。
+**macOS 安装**（两种方式任选一种）
+
+- **PKG**：双击 `.pkg`，按安装向导提示完成安装。目标位置为 `/Applications/RaceBox 同步.app`。
+- **DMG**：打开 `.dmg`，把「RaceBox 同步」拖到同一窗口的「Applications（应用程序）」，复制完成后推出磁盘映像。
+
+从访达的「应用程序」启动「RaceBox 同步」。如果已从磁盘映像运行，请先在菜单栏中退出旧进程。应用使用临时签名，PKG 未签名，两种安装包均未公证。
+
+安装后在设置页填写 PostgreSQL 或 MQTT 连接信息即可使用。macOS 的「检查并更新」会打开新版 DMG，退出旧版后拖拽覆盖安装。
 
 配置文件位置（首次运行自动生成）：
 

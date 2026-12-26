@@ -7,7 +7,7 @@
 #
 # 三个平台的安装包（本脚本只构建"当前这台机器"能构建的那一个，其余交给 GitHub Actions）：
 #   Windows x86-64 : racewong-<ver>-windows-x86_64.msi
-#   macOS   arm64  : racewong-<ver>-macos-aarch64.dmg（无 Developer ID，需用户手动放行）
+#   macOS   arm64  : racewong-<ver>-macos-aarch64.pkg 和 .dmg（无 Developer ID）
 #   Linux   x86-64 : racewong-<ver>-linux-x86_64.tar.gz（有 dpkg-deb 时还会出 .deb）
 #
 # 用法：
@@ -176,6 +176,14 @@ release_notes() { # release_notes <from> <to>
 build_app() { # build_app <target>
   local target="$1"
   step "构建 $target"
+  # 非交互式终端可能没有加载 rustup 的 PATH。
+  if ! have cargo && [ "$(host_os)" = macos ]; then
+    local tools="${CARGO_HOME:-$HOME/.cargo}/bin"
+    if [ ! -x "$tools/cargo" ]; then
+      tools="${RUSTUP_HOME:-$HOME/.rustup}/toolchains/stable-$target/bin"
+    fi
+    if [ -x "$tools/cargo" ]; then export PATH="$tools:$PATH"; fi
+  fi
   have cargo || die '找不到 cargo，请先安装 Rust 工具链；或者加 --no-build 让 GitHub Actions 构建（推荐）'
   ( cd "$APP_DIR"
     if [ "$SKIP_TESTS" = "0" ]; then run cargo test --bins --release || exit 1; fi
@@ -192,13 +200,32 @@ can_publish() {
   gh auth status >/dev/null 2>&1
 }
 
+make_app_icon() (
+  # Finder 和 Dock 需要包内的 ICNS，窗口运行时设置的 PNG 不会注册为应用图标。
+  local out="$1" tmp size
+  local frames=()
+  tmp="$(mktemp -d "$OUT_DIR/.icon.XXXXXX")" || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  for size in 16 32 128 256 512; do
+    sips -s format tiff -z "$size" "$size" "$APP_DIR/assets/icon256.png" \
+      --out "$tmp/$size.tiff" >/dev/null || exit 1
+    frames+=("$tmp/$size.tiff")
+  done
+  tiffutil -catnosizecheck "${frames[@]}" -out "$tmp/icon.tiff" >&2 || exit 1
+  tiff2icns "$tmp/icon.tiff" "$out" || exit 1
+  test -s "$out"
+)
+
 make_app_bundle() { # make_app_bundle <stage> <bin> <ver>
   local stage="$1" bin="$2" ver="$3"
   local contents="$stage/RaceBox 同步.app/Contents"
   mkdir -p "$contents/MacOS" "$contents/Resources"
   cp "$bin" "$contents/MacOS/$BIN_NAME"
   chmod +x "$contents/MacOS/$BIN_NAME"
-  [ -f "$APP_DIR/assets/icon256.png" ] && cp "$APP_DIR/assets/icon256.png" "$contents/Resources/icon256.png"
+  make_app_icon "$contents/Resources/AppIcon.icns" || die '生成 macOS 应用图标失败'
+  # 文档随应用一起安装，镜像根目录只显示应用和 Applications 快捷方式。
+  cp "$APP_DIR/README.md" "$contents/Resources/README.txt"
+  cp LICENSE "$contents/Resources/"
   cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -208,6 +235,7 @@ make_app_bundle() { # make_app_bundle <stage> <bin> <ver>
   <key>CFBundleDisplayName</key><string>RaceBox 同步</string>
   <key>CFBundleIdentifier</key><string>com.wangcw.racewong</string>
   <key>CFBundleExecutable</key><string>$BIN_NAME</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundleVersion</key><string>$ver</string>
   <key>CFBundleShortVersionString</key><string>$ver</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -219,8 +247,27 @@ make_app_bundle() { # make_app_bundle <stage> <bin> <ver>
 PLIST
   # Apple Silicon 要求代码对象具有签名；没有 Developer ID 时使用 ad-hoc 签名。
   # 这只能保证包结构可运行，不能通过 Gatekeeper 信任校验。
+  plutil -lint "$contents/Info.plist" >&2 || die "Info.plist 校验失败"
   codesign --force --deep --sign - "$stage/RaceBox 同步.app" || die 'macOS ad-hoc 签名失败'
+  codesign --verify --deep --strict "$stage/RaceBox 同步.app" || die 'macOS 签名校验失败'
 }
+
+make_dmg() (
+  local stage="$1" volume="$2" out="$3" tmp
+  tmp="$(mktemp -d "$OUT_DIR/.dmg.XXXXXX")" || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  # 先离线生成带卷名的 HFS+ 镜像，无需挂载临时磁盘。
+  hdiutil makehybrid -hfs -hfs-volume-name "$volume" -o "$tmp/raw.dmg" "$stage" >/dev/null || exit 1
+  # 新版 macOS 推荐用 diskutil 压缩。旧系统或无磁盘管理服务的构建环境仍需兼容。
+  if ! diskutil image create from --format UDZO "$tmp/raw.dmg" "$tmp/app.dmg" >"$tmp/diskutil.log" 2>&1; then
+    if ! hdiutil convert "$tmp/raw.dmg" -format UDZO -ov -o "$tmp/app.dmg" >"$tmp/convert.log" 2>&1; then
+      cat "$tmp/diskutil.log" "$tmp/convert.log" >&2
+      exit 1
+    fi
+  fi
+  hdiutil verify "$tmp/app.dmg" >/dev/null || exit 1
+  mv -f "$tmp/app.dmg" "$out"
+)
 
 make_deb() { # make_deb <stage> <bin> <ver> <out.deb>
   local stage="$1" bin="$2" ver="$3" out="$4"
@@ -280,43 +327,47 @@ make_package() { # make_package <target> <ver>  —— 输出产出的文件（�
   else
     cp "$bin" "$stage/$BIN_NAME"
     chmod +x "$stage/$BIN_NAME"
+    [ -f "$APP_DIR/README.md" ] && cp "$APP_DIR/README.md" "$stage/README.txt"
+    [ -f LICENSE ] && cp LICENSE "$stage/"
   fi
   if [ "$os" = "windows" ] && [ -f "$APP_DIR/assets/icon.ico" ]; then
     cp "$APP_DIR/assets/icon.ico" "$stage/"
   fi
-  [ -f "$APP_DIR/README.md" ] && cp "$APP_DIR/README.md" "$stage/README.txt"
-  [ -f LICENSE ] && cp LICENSE "$stage/"
 
   if [ "$os" = "windows" ]; then
     local zip="$OUT_DIR/$name.zip"
     rm -f "$zip"
     make_zip "$stage" "$zip" || die '打包 zip 失败'
-    ok "产出 $name.zip"
+    ok "产出 $name.zip" >&2
     echo "$zip"
   elif [ "$os" = "macos" ]; then
     have hdiutil || die '生成 DMG 需要 macOS hdiutil'
-    ln -s /Applications "$stage/Applications"
+    # 只安装签名后的应用，不能把镜像里的 Applications 链接打进 PKG。
+    local pkg="$OUT_DIR/$name.pkg"
+    pkgbuild --component "$stage/RaceBox 同步.app" --install-location /Applications \
+      --identifier com.wangcw.racewong --version "$ver" "$pkg" >&2 || die '生成 PKG 失败'
+    ok "产出 $name.pkg（未签名）" >&2
+    echo "$pkg"
+    ln -s /Applications "$stage/Applications" || die '创建应用程序快捷方式失败'
     local dmg="$OUT_DIR/$name.dmg"
-    rm -f "$dmg"
-    hdiutil create -volname "RaceBox 同步 $ver" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null \
-      || die '生成 DMG 失败'
-    ok "产出 $name.dmg（未公证）"
+    make_dmg "$stage" "RaceBox 同步 $ver" "$dmg" || die '生成或校验 DMG 失败'
+    ok "产出 $name.dmg（未公证）" >&2
     echo "$dmg"
   else
     local tgz="$OUT_DIR/$name.tar.gz"
     rm -f "$tgz"
     tar -czf "$tgz" -C "$OUT_DIR" "$name" || die '打包 tar.gz 失败'
-    ok "产出 $name.tar.gz"
+    ok "产出 $name.tar.gz" >&2
     echo "$tgz"
 
     if [ "$os" = "linux" ] && have dpkg-deb; then
       local deb="$OUT_DIR/$name.deb"
       rm -f "$deb"
       if make_deb "$stage" "$bin" "$ver" "$deb"; then
-        ok "产出 $name.deb"
+        ok "产出 $name.deb" >&2
         echo "$deb"
       else
-        warn '生成 deb 失败，仅保留 tar.gz'
+        warn '生成 deb 失败，仅保留 tar.gz' >&2
       fi
     fi
   fi
@@ -411,7 +462,6 @@ if [ "$BUILD_ONLY" = "1" ]; then
   ver="$(cargo_version)"
   target="$(host_target)"
   build_app "$target"
-  step '完成'
   make_package "$target" "$ver" | while read -r f; do [ -n "$f" ] && echo "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"; done
   exit 0
 fi
@@ -514,7 +564,8 @@ elif [ "$FORCE_BUILD" = "0" ] && ! can_publish; then
 else
   target="$(host_target)"
   build_app "$target"
-  while read -r f; do [ -n "$f" ] && assets+=("$f"); done < <(make_package "$target" "$ver")
+  packages="$(make_package "$target" "$ver")"
+  while IFS= read -r f; do [ -n "$f" ] && assets+=("$f"); done <<< "$packages"
 fi
 
 if [ ${#assets[@]} -gt 0 ]; then

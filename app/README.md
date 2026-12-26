@@ -257,7 +257,7 @@ row("主机", "Host", "ホスト", "호스트", "Host", "Host", "Хост", "Hô
 - Windows Release 只发布 `racewong-<版本>-windows-x86_64.msi`。MSI 按用户安装到
   `%LOCALAPPDATA%\RaceBox Sync`，同一 `UpgradeCode` 的新版本会直接覆盖升级，无需先卸载，
   也不要求管理员权限。
-- macOS Release 发布 `racewong-<版本>-macos-aarch64.dmg`，内含 ad-hoc 签名的 `.app`。
+- macOS Release 同时提供 `.pkg` 安装向导和 `.dmg` 拖拽安装包，两者均将同一个带图标的 `RaceBox 同步.app` 安装到「应用程序」。应用使用 ad-hoc 签名，PKG 未签名，均未公证。
   当前未配置 Developer ID 和 Apple 公证，因此首次运行仍需用户在系统设置中手动放行。
 - 设置页的“检查并更新”调用 GitHub `releases/latest`。发现更高的语义化版本后自动下载
   当前平台的 MSI/DMG；Windows **完全静默覆盖升级**（`msiexec /qn`，不弹任何向导、
@@ -578,9 +578,9 @@ Linux 暂不支持托盘（`tray-icon` 的 Linux 后端要 GTK / AppIndicator �
   所以本机的构建只是「让当前平台的包早几分钟出现」，而且**只有本机能上传时才有意义**
   —— `gh` 未登录且没有 `GITHUB_TOKEN` 时脚本会自动跳过本机构建（否则编出来的包无处可去），
   想强制构建加 `-Build` / `--build`。本机没有 cargo 时会回退到 WSL 里的 `script/build.sh`。
-- 本机只构建当前平台那一个包，产物形如：
+- 本机只构建当前平台的安装包，产物形如：
   - `racewong-<ver>-windows-x86_64.zip`
-  - `racewong-<ver>-macos-aarch64.tar.gz`（在 macOS 上还会出 `.dmg`，内含 `RaceBox 同步.app`）
+  - `racewong-<ver>-macos-aarch64.pkg` 和 `racewong-<ver>-macos-aarch64.dmg`
   - `racewong-<ver>-linux-x86_64.tar.gz`（有 `dpkg-deb` 时还会出 `.deb`）
 
 `.github/workflows/release.yml` 在三个 runner 上跑同一个脚本的 `-BuildOnly` / `--build-only`：
@@ -588,10 +588,10 @@ Linux 暂不支持托盘（`tray-icon` 的 Linux 后端要 GTK / AppIndicator �
 | Job | Runner | 目标 | 产物 |
 | --- | --- | --- | --- |
 | windows-x86_64 | windows-latest | `x86_64-pc-windows-msvc` | zip |
-| macos-aarch64 | macos-latest | `aarch64-apple-darwin` | tar.gz + dmg |
+| macos-aarch64 | macos-latest | `aarch64-apple-darwin` | pkg + dmg |
 | linux-x86_64 | ubuntu-latest | `x86_64-unknown-linux-gnu` | tar.gz + deb |
 
-推 `v*` tag 时自动把三个包挂到同一个 Release；也可在 Actions 页面手动 `workflow_dispatch`。
+推 `v*` tag 时自动把各平台的安装包挂到同一个 Release；也可在 Actions 页面手动 `workflow_dispatch`。
 
 ## 9. 与 Python 版本的差异
 
