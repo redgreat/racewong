@@ -18,11 +18,63 @@ pub async fn first_adapter() -> Result<Adapter, String> {
     Ok(adapters.remove(0))
 }
 
-/// 扫描设备；`cancel` 被置位时立即停止扫描并返回错误（由调用方翻译成“已取消”）。
+/// 设备身份。`key` 用来记住设备，`address` 只用于展示。
+///
+/// macOS 上 CoreBluetooth 不暴露 MAC，btleplug 的 `address()` 恒为全 0，
+/// 拿它当设备标识会把附近所有设备都当成同一台，见 [`find_device`]。
+pub struct DeviceInfo {
+    pub name: String,
+    /// 记住设备用的稳定标识：macOS 是 CoreBluetooth UUID，其它平台是 MAC。
+    pub key: String,
+    /// 展示用的 MAC，macOS 上拿不到，为空。
+    pub address: String,
+}
+
+/// 全 0 的地址不代表任何设备：macOS 上所有外设都是这个值。
+fn blank_address(address: &str) -> bool {
+    address.chars().all(|c| c == '0' || c == ':')
+}
+
+/// 展示用的 MAC；macOS 上拿不到，返回空串。
+fn display_address(props: &btleplug::api::PeripheralProperties) -> String {
+    let address = props.address.to_string();
+    if blank_address(&address) {
+        String::new()
+    } else {
+        address
+    }
+}
+
+/// 扫描到的一台设备该怎么处理。
+#[derive(Debug, PartialEq)]
+enum Pick {
+    /// 就是上次记住的那台，优先用它
+    Preferred,
+    /// 名字命中过滤条件
+    Named,
+    Skip,
+}
+
+/// 判断一台设备该不该选中：先比上次的设备标识，再比名字过滤。
+///
+/// 比的是设备标识而不是 MAC：macOS 上 CoreBluetooth 不给 MAC，所有外设的
+/// `address()` 都是全 0，拿它比会把附近任意一台蓝牙设备都当成上次的设备。
+fn classify(name: &str, key: &str, name_filter: &str, last_key: Option<&str>) -> Pick {
+    // 老版本在 macOS 上把全 0 地址写进了配置，那种值匹配不到任何设备
+    let last_key = last_key.filter(|key| !blank_address(key));
+    match last_key {
+        Some(last) if key.eq_ignore_ascii_case(last) => Pick::Preferred,
+        _ if !name_filter.is_empty() && name.contains(name_filter) => Pick::Named,
+        _ => Pick::Skip,
+    }
+}
+
+/// 扫描设备；`last_key` 是上次记住的设备标识（见 [`DeviceInfo::key`]），命中就优先用它。
+/// `cancel` 被置位时立即停止扫描并返回错误（由调用方翻译成“已取消”）。
 pub async fn find_device(
     adapter: &Adapter,
     name_filter: &str,
-    last_address: Option<&str>,
+    last_key: Option<&str>,
     timeout: Duration,
     cancel: &AtomicBool,
     mut on_device: impl FnMut(&str, &str),
@@ -41,20 +93,18 @@ pub async fn find_device(
         let mut named: Option<Peripheral> = None;
         for p in peripherals {
             if let Ok(Some(props)) = p.properties().await {
-                let address = props.address.to_string();
                 let name = props.local_name.clone().unwrap_or_default();
                 if !name.is_empty() {
-                    on_device(&name, &address);
+                    on_device(&name, &display_address(&props));
                 }
-                if let Some(last) = last_address {
-                    if address.eq_ignore_ascii_case(last) {
-                        preferred = Some(p.clone());
+                match classify(&name, &p.id().to_string(), name_filter, last_key) {
+                    Pick::Preferred => preferred = Some(p.clone()),
+                    Pick::Named => {
+                        if preferred.is_none() {
+                            named = Some(p.clone());
+                        }
                     }
-                }
-                if !name_filter.is_empty() && name.contains(name_filter) {
-                    if preferred.is_none() {
-                        named = Some(p.clone());
-                    }
+                    Pick::Skip => {}
                 }
             }
         }
@@ -81,10 +131,19 @@ pub async fn find_device(
     }
 }
 
-pub async fn device_info(peripheral: &Peripheral) -> (String, String) {
+pub async fn device_info(peripheral: &Peripheral) -> DeviceInfo {
+    let key = peripheral.id().to_string();
     match peripheral.properties().await {
-        Ok(Some(props)) => (props.local_name.unwrap_or_default(), props.address.to_string()),
-        _ => (String::new(), peripheral.address().to_string()),
+        Ok(Some(props)) => DeviceInfo {
+            address: display_address(&props),
+            name: props.local_name.unwrap_or_default(),
+            key,
+        },
+        _ => DeviceInfo {
+            name: String::new(),
+            key,
+            address: String::new(),
+        },
     }
 }
 
@@ -184,5 +243,38 @@ pub async fn next_notification(stream: &mut NotificationStream, timeout: Duratio
     match tokio::time::timeout(timeout, stream.next()).await {
         Ok(Some(note)) => Some(note.value),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// macOS 上 btleplug 给每个外设都返回全 0 地址，必须能识别出来当“没有地址”，
+    /// 否则记住的设备会匹配到附近任意一台蓝牙设备。
+    #[test]
+    fn blank_address_detects_missing_mac() {
+        assert!(blank_address("00:00:00:00:00"));
+        assert!(blank_address(""));
+        assert!(!blank_address("A4:C1:38:12:34:56"));
+        assert!(!blank_address("E6D8F1A0-9B1C-4D3A-8E2F-0123456789AB"));
+    }
+
+    /// 真机扫描结果（macOS）：四台设备 address 全是 00:00:00，只有 id 能区分。
+    /// 老配置里存的就是那个全 0 地址，必须当成“没记住设备”，回到名字过滤上。
+    #[test]
+    fn classify_falls_back_to_name_filter_on_macos() {
+        let racebox = "f63aba76-5035-3138-0b9a-27fe84422dd5";
+        let garmin = "ba32aeb3-e457-d48d-07d9-417b8e8fd6db";
+        let etrex = "88496236-7360-5892-1139-66dc2c321c9c";
+        let blank = Some("00:00:00:00:00");
+
+        assert_eq!(classify("RaceBox Mini S 2254300997", racebox, "RaceBox", blank), Pick::Named);
+        assert_eq!(classify("GarminSmart 5", garmin, "RaceBox", blank), Pick::Skip);
+        assert_eq!(classify("eTrex Solar", etrex, "RaceBox", blank), Pick::Skip);
+        // 记住的设备命中就优先，哪怕名字对不上过滤条件
+        assert_eq!(classify("RBX2_1234", racebox, "RaceBox Mini S", Some(racebox)), Pick::Preferred);
+        // 没设过滤条件时谁都不选，等超时
+        assert_eq!(classify("RaceBox Mini S 2254300997", racebox, "", None), Pick::Skip);
     }
 }

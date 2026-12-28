@@ -1343,7 +1343,11 @@ impl App {
         // 预先取快照，避免闭包里同时借用 self
         let connected = !(self.device_name.is_empty() && self.device_address.is_empty());
         let device_line = if connected {
-            format!("{} ({})", self.device_name, self.device_address)
+            if self.device_address.is_empty() {
+                self.device_name.clone()
+            } else {
+                format!("{} ({})", self.device_name, self.device_address)
+            }
         } else {
             t!("未连接", "not connected").to_string()
         };

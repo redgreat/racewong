@@ -1303,26 +1303,29 @@ async fn run_inner(
         }
     };
 
-    let (device_name, device_address) = ble::device_info(&peripheral).await;
+    let ble::DeviceInfo {
+        name: device_name,
+        key: device_key,
+        address: device_address,
+    } = ble::device_info(&peripheral).await;
     let _ = tx.send(UiEvent::DeviceFound {
         name: device_name.clone(),
         address: device_address.clone(),
     });
     let _ = tx.send(UiEvent::RememberDevice {
-        address: device_address.clone(),
+        address: device_key,
         name: device_name.clone(),
     });
+    // macOS 上拿不到 MAC，这时只报名字
+    let label = match (device_name.is_empty(), device_address.is_empty()) {
+        (false, false) => format!("{} ({})", device_name, device_address),
+        (false, true) => device_name.clone(),
+        (true, false) => device_address.clone(),
+        (true, true) => t!("未知设备", "unknown device").to_string(),
+    };
     let _ = tx.send(UiEvent::log(
         LogLevel::Info,
-        tr!(
-            "已找到设备: {} ({device_address})",
-            "device found: {} ({device_address})",
-            if device_name.is_empty() {
-                t!("未知设备", "unknown device")
-            } else {
-                device_name.as_str()
-            }
-        ),
+        tr!("已找到设备: {label}", "device found: {label}"),
     ));
 
     let _ = tx.send(UiEvent::Phase(Phase::Connecting));
